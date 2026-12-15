@@ -1,0 +1,148 @@
+<p align="center"><img src="docs/icon-512.png" width="128" alt="FracTeal icon"></p>
+
+<h1 align="center">FracTeal</h1>
+
+<p align="center"><b>Real-time 3D fractal explorer for Android</b><br>
+Rust · raw Vulkan · Mandelbulber-style rendering</p>
+
+![FracTeal](docs/banner.jpg)
+
+FracTeal is a real-time 3D fractal explorer for Android, written in Rust on raw Vulkan
+(`ash`). It ray-marches distance-estimated fractals in a compute shader. While you
+move, it renders a fast preview. When you stop, it progressively refines the
+image to full resolution with Mandelbulber-style effects.
+
+![Gallery](docs/gallery.jpg)
+
+![UI](docs/ui.jpg)
+
+## Features
+
+**Formulas** (each selected with Vulkan specialisation constants, so the driver
+compiles only the active one):
+Mandelbulb (any power, theta/phi phase), Mandelbox (scale, fold limit,
+min/fixed radius, per-iteration rotation), Menger sponge and Sierpinski
+(kaleidoscopic IFS with rotation), quaternion Julia (4D slice), box-bulb hybrid,
+pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybrid.
+
+**Rendering**
+- Distance-estimated ray marching. The hit threshold follows the pixel footprint
+  ("detail level"); bounding-sphere culling and a step multiplier are included.
+- Sun with soft shadows. When accumulating, the light direction is sampled across
+  the sun disk, so the shadows become physically soft.
+- Ambient occlusion: a fast 5-tap distance-field mode, or ray-traced multi-ray AO
+  that converges over samples.
+- Blinn-Phong specular, a camera headlight, and Fresnel reflections with up to
+  3 bounces.
+- Colouring with cosine palettes driven by orbit traps (radius, iterations,
+  plane), normals or radius.
+- Orbit-trap emission ("fake lights"), volumetric fog with sun scattering, a
+  step-count glow, and a sky gradient with a sun disk.
+- Thin-lens depth of field with sub-pixel jitter anti-aliasing. Double-tap to set
+  the focus on a surface.
+- ACES / filmic / Reinhard tone mapping, plus exposure, contrast, saturation,
+  vignette, gamma and dithering.
+
+**Real-time strategy**
+- *Moving:* a deterministic preview at a dynamic resolution. GPU timestamp
+  queries measure the cost per pixel, and the scale adapts to hold the target
+  frame rate (30 fps by default, adjustable from 20 to 120).
+- *Still:* full-resolution progressive refinement into an RGBA32F accumulation
+  buffer. Each frame renders a band of rows sized to the frame budget, so the UI
+  stays responsive even when one full sample takes much longer than a frame.
+  Refinement stops at `max samples` (256 by default), so a finished image costs
+  no GPU time.
+- Camera speed is proportional to the distance estimate at the camera, computed
+  by a CPU port of every formula. This lets you fly into a fractal from the
+  outside down to fine detail without passing through the surface.
+
+**App**
+- egui UI drawn by its own small Vulkan painter. It has scenes, all parameters,
+  a "Photo" button that saves a PNG, and stats.
+- Touch: one finger looks around (Fly mode) or orbits (Orbit mode). Two fingers
+  pinch to move forward and back, drag to pan, and twist to roll (when the
+  horizon is unlocked). Double-tap sets the focus. The **Fwd** / **Back**
+  buttons fly continuously.
+- Desktop: left-drag looks, right-drag pans, the wheel moves, WASD/R/F flies,
+  the arrow keys turn, Shift goes faster, and P takes a screenshot.
+
+## Install
+
+Every push to `main` builds a signed APK with GitHub Actions. Download the
+`fracteal-apk` artifact from the latest run in the **Actions** tab, or from a
+release, then:
+
+```sh
+adb install -r fracteal.apk
+```
+
+## Building the Android APK
+
+Requirements:
+- Rust with the `aarch64-linux-android` target
+- `cargo-ndk` (`cargo install cargo-ndk`)
+- JDK 17 or newer
+- Android SDK with platform 35, build-tools 35 and NDK `28.2.13676358`
+
+```sh
+export ANDROID_HOME=/path/to/android-sdk
+./build-android.sh                 # → dist/fracteal.apk (arm64)
+./build-android.sh x86_64          # also include x86_64 for the emulator
+adb install -r dist/fracteal.apk
+```
+
+The Gradle project in `android/` runs `cargo ndk` itself (task `cargoBuild`),
+so you can also open `android/` in Android Studio or run
+`cd android && ./gradlew assembleRelease`. The release APK is signed with the
+debug key so it installs directly. Set up your own signing config before you
+publish it.
+
+The app is a pure `NativeActivity` with no Java code. It needs Android 8.0+
+(API 26) and Vulkan 1.0. Screenshots are saved to
+`Android/data/dev.fracteal.app/files/`. Get them with:
+
+```sh
+adb pull /sdcard/Android/data/dev.fracteal.app/files/
+```
+
+## Desktop (development)
+
+```sh
+cargo run --release                              # interactive window
+cargo run --release -- --list-presets
+cargo run --release -- --headless --preset 5 --size 1920x1080 --samples 256 --out cathedral.png
+cargo run --release -- --headless --preset 0 --cam 0,-0.95,0.95 --target 0,-0.45,0.55 --out closeup.png
+cargo run --release -- --headless --preset 0 --ui --out ui.png   # render with the UI panel
+```
+
+Set `MB_VALIDATION=1` to enable the Khronos validation layer, and `MB_NO_VSYNC=1`
+for a mailbox or immediate present mode. Headless rendering works with no GPU
+through Mesa's lavapipe (`VK_ICD_FILENAMES=.../lvp_icd.json`).
+
+## Code map
+
+| Path | Purpose |
+|---|---|
+| `shaders/fractal.comp` | Formulas, ray marcher, lighting, AO, shadows, reflections, DOF, accumulation |
+| `shaders/present.frag` | Upscaling, tone mapping, colour grading |
+| `shaders/globals.glsl` | Uniform block (mirrors `GpuGlobals` in `src/params.rs`) |
+| `src/renderer.rs` | Vulkan frame: compute pass, present pass, egui, timestamps, offscreen capture |
+| `src/scheduler.rs` | Dynamic resolution and band-based progressive refinement |
+| `src/gpu.rs`, `src/swapchain.rs` | Device, memory and swapchain helpers |
+| `src/egui_painter.rs` | egui renderer |
+| `src/fractal_cpu.rs` | CPU distance estimators (camera speed, collision, tap-to-focus) |
+| `src/app.rs` | winit app: lifecycle (Android suspend/resume), input, frame loop |
+| `src/ui.rs`, `src/presets.rs`, `src/params.rs` | UI, scenes, parameters |
+| `android/` | Gradle project (NativeActivity manifest, icon, cargo-ndk task) |
+
+`build.rs` compiles the shaders with `glslc`, found in `$GLSLC`, the NDK or
+`PATH`. Without `glslc` it uses the checked-in SPIR-V in `shaders/prebuilt/`.
+After you edit a shader, run `scripts/compile-shaders.sh` to update those files.
+
+## Limitations
+
+- Positions are 32-bit floats, so very deep zooms (closer than about 1e-5 to the
+  surface) become blocky. Mandelbulber uses doubles for this.
+- The surface uses `preTransform = IDENTITY`. On rotated displays the Android
+  compositor rotates the image, which costs a little extra GPU time.
+- Settings are not saved between sessions.

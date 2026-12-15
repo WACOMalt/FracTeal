@@ -1,0 +1,495 @@
+//! egui user interface.
+
+use crate::camera::{CamMode, Camera};
+use crate::params::{Formula, Params, AO_MODES, COLOR_MODES, PALETTES, TONEMAPPERS};
+use crate::presets::{default_camera, presets, Preset};
+use crate::scheduler::Quality;
+use egui::{Align2, Color32, RichText, Slider};
+use std::time::{Duration, Instant};
+
+#[derive(Default, Clone)]
+pub struct Stats {
+    pub fps: f32,
+    pub gpu_ms: f32,
+    pub scale: f32,
+    pub sample: u32,
+    pub interactive: bool,
+    pub still_size: (u32, u32),
+    pub preview_size: (u32, u32),
+    pub cam_de: f32,
+    pub device: String,
+    pub timestamps: bool,
+}
+
+pub struct Model {
+    pub params: Params,
+    pub camera: Camera,
+    pub quality: Quality,
+    pub cam_mode: CamMode,
+    pub move_speed: f32,
+    pub look_sensitivity: f32,
+    pub horizon_lock: bool,
+    pub ui_scale: f32,
+    pub panel_open: bool,
+    pub show_stats: bool,
+    pub tap_to_focus: bool,
+    pub stats: Stats,
+    pub message: Option<(String, Instant)>,
+    pub presets: Vec<Preset>,
+    /// Set by the UI, consumed by the app.
+    pub req_screenshot: bool,
+    /// -1..1 while the on-screen fly buttons are held.
+    pub hold_move: f32,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        let presets = presets();
+        Model {
+            params: presets[0].params.clone(),
+            camera: presets[0].camera,
+            quality: Quality::default(),
+            cam_mode: CamMode::Fly,
+            move_speed: 1.0,
+            look_sensitivity: 1.0,
+            horizon_lock: true,
+            ui_scale: 1.0,
+            panel_open: false,
+            show_stats: true,
+            tap_to_focus: true,
+            stats: Stats::default(),
+            message: None,
+            presets,
+            req_screenshot: false,
+            hold_move: 0.0,
+        }
+    }
+}
+
+impl Model {
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        log::info!("{m}");
+        self.message = Some((m, Instant::now()));
+    }
+}
+
+/// FracTeal brand colours.
+pub mod theme {
+    use egui::Color32;
+    /// Primary accent (teal 500).
+    pub const TEAL: Color32 = Color32::from_rgb(20, 184, 166);
+    /// Highlights and text accents (teal 300).
+    pub const TEAL_LIGHT: Color32 = Color32::from_rgb(94, 234, 212);
+    /// Pressed / active widgets (teal 700).
+    pub const TEAL_DARK: Color32 = Color32::from_rgb(15, 118, 110);
+    /// Deep teal used for panel backgrounds.
+    pub const DEEP: Color32 = Color32::from_rgb(8, 28, 30);
+    /// Idle widget fill.
+    pub const SLATE: Color32 = Color32::from_rgb(24, 48, 50);
+}
+
+pub fn setup_style(ctx: &egui::Context) {
+    use egui::Stroke;
+    use theme::*;
+    let mut v = egui::Visuals::dark();
+    v.window_fill = Color32::from_rgba_unmultiplied(DEEP.r(), DEEP.g(), DEEP.b(), 232);
+    v.panel_fill = v.window_fill;
+    v.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 184, 166, 110));
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.extreme_bg_color = Color32::from_rgb(4, 16, 18);
+    v.faint_bg_color = Color32::from_rgb(14, 36, 38);
+    v.hyperlink_color = TEAL_LIGHT;
+    v.selection.bg_fill = TEAL_DARK;
+    v.selection.stroke = Stroke::new(1.0, TEAL_LIGHT);
+    v.slider_trailing_fill = true;
+
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(30, 66, 68));
+    w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(196, 214, 212));
+    w.inactive.bg_fill = SLATE;
+    w.inactive.weak_bg_fill = SLATE;
+    w.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(220, 236, 234));
+    w.hovered.bg_fill = Color32::from_rgb(19, 78, 74);
+    w.hovered.weak_bg_fill = Color32::from_rgb(19, 78, 74);
+    w.hovered.bg_stroke = Stroke::new(1.0, TEAL);
+    w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    w.active.bg_fill = TEAL_DARK;
+    w.active.weak_bg_fill = TEAL_DARK;
+    w.active.bg_stroke = Stroke::new(1.0, TEAL_LIGHT);
+    w.active.fg_stroke = Stroke::new(2.0, Color32::WHITE);
+    w.open.bg_fill = SLATE;
+    w.open.weak_bg_fill = SLATE;
+    w.open.bg_stroke = Stroke::new(1.0, TEAL);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        s.spacing.interact_size = egui::vec2(40.0, 26.0);
+        s.spacing.slider_width = 150.0;
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.scroll.bar_width = 10.0;
+        s.interaction.tooltip_delay = 0.3;
+    });
+}
+
+fn sl(ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, label: &str) -> bool {
+    ui.add(Slider::new(v, r).text(label)).changed()
+}
+fn sl_log(ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, label: &str) -> bool {
+    ui.add(Slider::new(v, r).logarithmic(true).text(label)).changed()
+}
+fn sl_i(ui: &mut egui::Ui, v: &mut i32, r: std::ops::RangeInclusive<i32>, label: &str) -> bool {
+    ui.add(Slider::new(v, r).text(label)).changed()
+}
+fn color(ui: &mut egui::Ui, c: &mut [f32; 3], label: &str) {
+    ui.horizontal(|ui| {
+        ui.color_edit_button_rgb(c);
+        ui.label(label);
+    });
+}
+fn vec3(ui: &mut egui::Ui, v: &mut [f32; 3], r: std::ops::RangeInclusive<f32>, label: &str) {
+    ui.label(label);
+    for (i, n) in ["x", "y", "z"].iter().enumerate() {
+        ui.add(Slider::new(&mut v[i], r.clone()).text(*n));
+    }
+}
+fn combo(ui: &mut egui::Ui, label: &str, v: &mut i32, names: &[&str]) {
+    egui::ComboBox::from_label(label)
+        .selected_text(names[(*v).clamp(0, names.len() as i32 - 1) as usize])
+        .show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                ui.selectable_value(v, i as i32, *n);
+            }
+        });
+}
+
+/// Draws the whole UI. `ui` is egui's root Ui.
+pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
+    let ctx = ui.ctx().clone();
+
+    // ---- top bar: menu toggle + stats
+    egui::Area::new(egui::Id::unique("topbar"))
+        .anchor(Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
+        .show(&ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(4, 20, 22, 170))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 184, 166, 90)))
+                .corner_radius(10)
+                .inner_margin(6)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Frac").strong().size(18.0).color(Color32::WHITE));
+                        ui.add_space(-ui.spacing().item_spacing.x);
+                        ui.label(RichText::new("Teal").strong().size(18.0).color(theme::TEAL_LIGHT));
+                        ui.add_space(4.0);
+                        let label = if m.panel_open { "Close" } else { "Menu" };
+                        if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(64.0, 34.0))).clicked() {
+                            m.panel_open = !m.panel_open;
+                        }
+                        if ui.add(egui::Button::new("Photo").min_size(egui::vec2(56.0, 34.0))).clicked() {
+                            m.req_screenshot = true;
+                        }
+                        if m.show_stats {
+                            let s = &m.stats;
+                            let mode = if s.interactive {
+                                format!("{:.0}% res", s.scale * 100.0)
+                            } else if s.sample >= m.quality.max_samples {
+                                "done".to_string()
+                            } else {
+                                format!("refining {}/{}", s.sample, m.quality.max_samples)
+                            };
+                            let gpu = if s.timestamps { format!(" | gpu {:.1} ms", s.gpu_ms) } else { String::new() };
+                            ui.label(RichText::new(format!("{:.0} fps{gpu} | {mode}", s.fps)).monospace().color(Color32::from_rgb(170, 214, 208)));
+                        }
+                    });
+                });
+        });
+
+    // ---- toast
+    if let Some((msg, t)) = &m.message {
+        if t.elapsed() < Duration::from_secs(4) {
+            egui::Area::new(egui::Id::unique("toast"))
+                .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 190))
+                        .corner_radius(8)
+                        .inner_margin(10)
+                        .show(ui, |ui| ui.label(RichText::new(msg).color(Color32::WHITE)));
+                });
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            m.message = None;
+        }
+    }
+
+    // ---- fly buttons
+    m.hold_move = 0.0;
+    if m.cam_mode == CamMode::Fly {
+        egui::Area::new(egui::Id::unique("flybuttons"))
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -36.0))
+            .show(&ctx, |ui| {
+                ui.vertical(|ui| {
+                    let big = egui::vec2(76.0, 56.0);
+                    let fill = Color32::from_rgba_unmultiplied(15, 118, 110, 170);
+                    let f = ui.add(egui::Button::new(RichText::new("Fwd").size(18.0).strong()).fill(fill).min_size(big));
+                    let b = ui.add(egui::Button::new(RichText::new("Back").size(18.0).strong()).fill(fill).min_size(big));
+                    if f.is_pointer_button_down_on() {
+                        m.hold_move = 1.0;
+                    }
+                    if b.is_pointer_button_down_on() {
+                        m.hold_move = -1.0;
+                    }
+                });
+            });
+    }
+
+    if !m.panel_open {
+        return;
+    }
+
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 16.0).min(380.0);
+    egui::Window::new("Settings")
+        .anchor(Align2::LEFT_TOP, egui::vec2(8.0, 62.0))
+        .default_width(width)
+        .max_height(screen.height() - 76.0)
+        .default_height(screen.height() - 76.0)
+        .resizable(false)
+        .collapsible(false)
+        .vscroll(true)
+        .show(&ctx, |ui| {
+            ui.set_width(width - 20.0);
+            panel(ui, m);
+        });
+}
+
+fn panel(ui: &mut egui::Ui, m: &mut Model) {
+    egui::CollapsingHeader::new("Scenes").default_open(true).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut chosen = None;
+            for (i, p) in m.presets.iter().enumerate() {
+                if ui.button(p.name).clicked() {
+                    chosen = Some(i);
+                }
+            }
+            if let Some(i) = chosen {
+                m.params = m.presets[i].params.clone();
+                m.camera = m.presets[i].camera;
+                let name = m.presets[i].name;
+                m.notify(format!("Scene: {name}"));
+            }
+        });
+    });
+
+    egui::CollapsingHeader::new("Fractal").default_open(true).show(ui, |ui| {
+        let p = &mut m.params;
+        let mut f = p.formula;
+        egui::ComboBox::from_label("Formula").selected_text(f.name()).show_ui(ui, |ui| {
+            for x in Formula::ALL {
+                ui.selectable_value(&mut f, x, x.name());
+            }
+        });
+        if f != p.formula {
+            *p = Params::for_formula(f);
+            m.camera = default_camera(f);
+        }
+        let p = &mut m.params;
+        sl_i(ui, &mut p.iterations, 1..=60, "iterations");
+        match p.formula {
+            Formula::Mandelbulb => {
+                sl(ui, &mut p.power, 1.5..=16.0, "power");
+                sl(ui, &mut p.phase[0], -180.0..=180.0, "theta phase");
+                sl(ui, &mut p.phase[1], -180.0..=180.0, "phi phase");
+                sl_log(ui, &mut p.bailout, 1.5..=64.0, "bailout");
+            }
+            Formula::Mandelbox | Formula::Hybrid => {
+                sl(ui, &mut p.box_scale, -3.0..=3.0, "scale");
+                sl(ui, &mut p.fold_limit, 0.3..=2.0, "fold limit");
+                sl(ui, &mut p.min_radius, 0.0..=1.5, "min radius");
+                sl(ui, &mut p.fixed_radius, 0.2..=2.0, "fixed radius");
+                if p.formula == Formula::Hybrid {
+                    sl(ui, &mut p.power, 1.5..=12.0, "bulb power");
+                    sl_i(ui, &mut p.hybrid_period, 1..=4, "bulb iters per box");
+                }
+                sl_log(ui, &mut p.bailout, 2.0..=1000.0, "bailout");
+                vec3(ui, &mut p.ifs_rot, -180.0..=180.0, "rotation per iteration (deg)");
+            }
+            Formula::Menger | Formula::Sierpinski => {
+                sl(ui, &mut p.ifs_scale, 1.2..=4.0, "scale");
+                vec3(ui, &mut p.ifs_offset, 0.0..=2.0, "offset");
+                vec3(ui, &mut p.ifs_rot, -180.0..=180.0, "rotation per iteration (deg)");
+            }
+            Formula::QuatJulia => {
+                ui.label("julia constant c");
+                for (i, n) in ["c.x", "c.y", "c.z", "c.w"].iter().enumerate() {
+                    ui.add(Slider::new(&mut p.quat_c[i], -1.5..=1.5).text(*n));
+                }
+                sl(ui, &mut p.quat_slice, -1.0..=1.0, "4D slice (w)");
+            }
+            Formula::Kleinian => {
+                sl(ui, &mut p.ifs_scale, 0.5..=1.5, "size");
+                sl(ui, &mut p.kleinian_thickness, 0.0..=1.5, "thickness");
+                vec3(ui, &mut p.ifs_offset, 0.3..=1.5, "box size");
+                vec3(ui, &mut p.ifs_rot, -45.0..=45.0, "rotation per iteration (deg)");
+            }
+        }
+        if p.formula.supports_julia() {
+            ui.checkbox(&mut p.julia, "Julia mode");
+            if p.julia {
+                vec3(ui, &mut p.julia_c, -2.0..=2.0, "julia constant");
+            }
+        }
+    });
+
+    egui::CollapsingHeader::new("Ray marching").show(ui, |ui| {
+        let p = &mut m.params;
+        sl_log(ui, &mut p.detail, 0.1..=10.0, "detail level");
+        sl_i(ui, &mut p.max_steps, 32..=1000, "max steps");
+        sl(ui, &mut p.step_factor, 0.2..=1.0, "step factor");
+        sl_log(ui, &mut p.max_dist, 2.0..=500.0, "max distance");
+        sl_log(ui, &mut p.bound_radius, 0.5..=1000.0, "bounding radius");
+    });
+
+    egui::CollapsingHeader::new("Lighting").show(ui, |ui| {
+        let p = &mut m.params;
+        sl(ui, &mut p.sun_azimuth, -180.0..=180.0, "sun azimuth");
+        sl(ui, &mut p.sun_elevation, -90.0..=90.0, "sun elevation");
+        sl(ui, &mut p.sun_intensity, 0.0..=8.0, "sun intensity");
+        color(ui, &mut p.sun_color, "sun colour");
+        ui.checkbox(&mut p.shadows, "Soft shadows");
+        if p.shadows {
+            sl_log(ui, &mut p.shadow_softness, 0.002..=0.5, "shadow softness");
+        }
+        sl(ui, &mut p.ambient_intensity, 0.0..=3.0, "ambient");
+        color(ui, &mut p.ambient_color, "ambient colour");
+        combo(ui, "Ambient occlusion", &mut p.ao_mode, &AO_MODES);
+        if p.ao_mode > 0 {
+            sl(ui, &mut p.ao_strength, 0.0..=1.0, "AO strength");
+            sl_log(ui, &mut p.ao_radius, 0.005..=1.0, "AO radius");
+        }
+        sl(ui, &mut p.specular, 0.0..=3.0, "specular");
+        sl_log(ui, &mut p.shininess, 2.0..=512.0, "shininess");
+        sl(ui, &mut p.headlight, 0.0..=2.0, "camera light");
+        sl(ui, &mut p.reflectivity, 0.0..=1.0, "reflectivity");
+        sl_i(ui, &mut p.bounces, 0..=3, "reflection bounces");
+    });
+
+    egui::CollapsingHeader::new("Colouring").show(ui, |ui| {
+        let p = &mut m.params;
+        combo(ui, "Colour mode", &mut p.color_mode, &COLOR_MODES);
+        egui::ComboBox::from_label("Palette").selected_text("choose").show_ui(ui, |ui| {
+            for pl in PALETTES.iter() {
+                if ui.selectable_label(false, pl.name).clicked() {
+                    p.palette = [pl.a, pl.b, pl.c, pl.d];
+                }
+            }
+        });
+        sl_log(ui, &mut p.color_speed, 0.02..=10.0, "colour speed");
+        sl(ui, &mut p.color_offset, 0.0..=1.0, "colour offset");
+        sl(ui, &mut p.palette_mix, 0.0..=1.0, "palette amount");
+        color(ui, &mut p.base_color, "base colour");
+        ui.separator();
+        ui.label("Orbit-trap emission (fake lights)");
+        sl(ui, &mut p.emit_intensity, 0.0..=10.0, "emission");
+        color(ui, &mut p.emit_color, "emission colour");
+        sl_log(ui, &mut p.emit_falloff, 0.5..=100.0, "falloff");
+        vec3(ui, &mut p.trap_point, -2.0..=2.0, "trap point");
+    });
+
+    egui::CollapsingHeader::new("Atmosphere").show(ui, |ui| {
+        let p = &mut m.params;
+        sl_log(ui, &mut p.fog_density, 0.0001..=5.0, "fog density");
+        if ui.button("No fog").clicked() {
+            p.fog_density = 0.0;
+        }
+        color(ui, &mut p.fog_color, "fog colour");
+        sl(ui, &mut p.glow_intensity, 0.0..=4.0, "glow");
+        color(ui, &mut p.glow_color, "glow colour");
+        color(ui, &mut p.sky_top, "sky zenith");
+        color(ui, &mut p.sky_horizon, "sky horizon");
+        sl(ui, &mut p.sun_disk_size, 0.0..=10.0, "sun disk size (deg)");
+        sl(ui, &mut p.sun_disk_intensity, 0.0..=30.0, "sun disk brightness");
+    });
+
+    egui::CollapsingHeader::new("Camera & lens").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut m.cam_mode, CamMode::Fly, "Fly");
+            ui.selectable_value(&mut m.cam_mode, CamMode::Orbit, "Orbit");
+        });
+        let p = &mut m.params;
+        sl(ui, &mut p.fov_deg, 10.0..=120.0, "field of view");
+        sl_log(ui, &mut p.aperture, 0.0001..=0.2, "aperture (DOF)");
+        if ui.button("No depth of field").clicked() {
+            p.aperture = 0.0;
+        }
+        sl_log(ui, &mut p.focus_dist, 0.001..=50.0, "focus distance");
+        ui.checkbox(&mut m.tap_to_focus, "Double-tap sets focus");
+        sl_log(ui, &mut m.move_speed, 0.1..=10.0, "move speed");
+        sl_log(ui, &mut m.look_sensitivity, 0.2..=5.0, "look sensitivity");
+        ui.checkbox(&mut m.horizon_lock, "Lock horizon");
+        ui.horizontal(|ui| {
+            if ui.button("Level horizon").clicked() {
+                m.camera.level();
+            }
+            if ui.button("Reset view").clicked() {
+                m.camera = default_camera(m.params.formula);
+            }
+        });
+        let c = m.camera.pos;
+        ui.label(format!("pos {:.5} {:.5} {:.5}\nsurface distance {:.2e}", c.x, c.y, c.z, m.stats.cam_de));
+    });
+
+    egui::CollapsingHeader::new("Post processing").show(ui, |ui| {
+        let p = &mut m.params;
+        sl_log(ui, &mut p.exposure, 0.05..=10.0, "exposure");
+        combo(ui, "Tone mapping", &mut p.tonemap, &TONEMAPPERS);
+        sl(ui, &mut p.contrast, 0.5..=2.0, "contrast");
+        sl(ui, &mut p.saturation, 0.0..=2.0, "saturation");
+        sl(ui, &mut p.vignette, 0.0..=1.0, "vignette");
+        sl(ui, &mut p.gamma, 1.0..=3.0, "gamma");
+    });
+
+    egui::CollapsingHeader::new("Quality & performance").show(ui, |ui| {
+        let q = &mut m.quality;
+        egui::ComboBox::from_label("Target fps").selected_text(format!("{:.0}", q.target_fps)).show_ui(ui, |ui| {
+            for f in [20.0, 30.0, 45.0, 60.0, 90.0, 120.0] {
+                ui.selectable_value(&mut q.target_fps, f, format!("{f:.0}"));
+            }
+        });
+        ui.checkbox(&mut q.auto_scale, "Dynamic resolution while moving");
+        if q.auto_scale {
+            sl(ui, &mut q.min_scale, 0.1..=1.0, "min scale");
+            sl(ui, &mut q.max_scale, 0.1..=1.0, "max scale");
+            q.max_scale = q.max_scale.max(q.min_scale);
+        } else {
+            sl(ui, &mut q.fixed_scale, 0.1..=1.0, "render scale");
+        }
+        ui.checkbox(&mut q.progressive, "Progressive refinement when still");
+        sl(ui, &mut q.still_scale, 0.25..=1.0, "still resolution");
+        let mut ms = q.max_samples as i32;
+        if sl_i(ui, &mut ms, 1..=4096, "max samples") {
+            q.max_samples = ms.max(1) as u32;
+        }
+        ui.separator();
+        sl(ui, &mut m.ui_scale, 0.6..=2.0, "UI scale");
+        ui.checkbox(&mut m.show_stats, "Show stats");
+        let s = &m.stats;
+        ui.label(
+            RichText::new(format!(
+                "{}\npreview {}x{}  still {}x{}",
+                s.device, s.preview_size.0, s.preview_size.1, s.still_size.0, s.still_size.1
+            ))
+            .small(),
+        );
+    });
+
+    ui.separator();
+    ui.label(
+        RichText::new(
+            "1 finger: look / orbit   2 fingers: pinch = move, drag = pan, twist = roll   double tap: focus",
+        )
+        .small()
+        .color(Color32::GRAY),
+    );
+}

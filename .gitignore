@@ -1,0 +1,7 @@
+/target
+/dist
+*.png
+!docs/*.png
+!android/app/src/main/res/**/*.png
+*.jks
+*.keystore

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@color/fracteal_deep</item>
+        <!-- keep the UI clear of camera cutouts -->
+        <item name="android:windowLayoutInDisplayCutoutMode">never</item>
+    </style>
+</resources>

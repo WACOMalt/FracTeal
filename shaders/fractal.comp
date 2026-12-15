@@ -1,0 +1,498 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Distance-estimated ray marcher for 3D fractals.
+//
+// Interactive mode (state.y == 0): one deterministic sample per pixel is written
+// into the low-resolution preview image.
+// Still mode (state.y == 1): every invocation adds one jittered sample (sub-pixel
+// AA, thin-lens depth of field, stochastic AO / shadows) to the running average in
+// the full-resolution accumulation image. Only rows [target.z, target.w) are
+// processed per dispatch, so expensive frames are spread over several vsyncs.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Specialisation constants: the driver strips all code of the unused formulas.
+layout(constant_id = 0) const int FORMULA = 0;
+layout(constant_id = 1) const bool JULIA = false;
+
+#include "globals.glsl"
+
+layout(set = 0, binding = 1, rgba32f) uniform image2D accumImg;
+layout(set = 0, binding = 2, rgba16f) uniform image2D previewImg;
+
+const float PI = 3.14159265358979;
+
+#define F_MANDELBULB 0
+#define F_MANDELBOX 1
+#define F_MENGER 2
+#define F_SIERPINSKI 3
+#define F_QUATJULIA 4
+#define F_HYBRID 5
+#define F_KLEINIAN 6
+
+// ---------------------------------------------------------------- random
+
+uint pcg(inout uint s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+float rnd(inout uint s) { return float(pcg(s)) * (1.0 / 4294967296.0); }
+
+vec3 cosineHemisphere(vec3 n, inout uint seed) {
+    float u = rnd(seed), v = rnd(seed);
+    float r = sqrt(u), a = 2.0 * PI * v;
+    vec3 t = normalize(abs(n.z) < 0.999 ? cross(n, vec3(0, 0, 1)) : cross(n, vec3(1, 0, 0)));
+    vec3 b = cross(n, t);
+    return normalize(t * (r * cos(a)) + b * (r * sin(a)) + n * sqrt(max(0.0, 1.0 - u)));
+}
+
+vec2 diskSample(inout uint seed) {
+    float r = sqrt(rnd(seed)), a = 2.0 * PI * rnd(seed);
+    return r * vec2(cos(a), sin(a));
+}
+
+// ---------------------------------------------------------------- formulas
+// Every formula returns a distance estimate and fills an orbit trap:
+//   trap.x = min |z|^2, trap.y = min distance to trap point,
+//   trap.z = escape iteration / iterations, trap.w = min |z.z| (plane trap)
+
+mat3 iterRot() { return transpose(mat3(rot0.xyz, rot1.xyz, rot2.xyz)); }
+
+void updateTrap(inout vec4 trap, vec3 z) {
+    trap.x = min(trap.x, dot(z, z));
+    trap.y = min(trap.y, length(z - trapPoint.xyz));
+    trap.w = min(trap.w, abs(z.z));
+}
+
+void bulbStep(inout vec3 z, inout float dr, float r, vec3 c) {
+    float power = fr0.x;
+    float theta = acos(clamp(z.z / r, -1.0, 1.0));
+    float phi = atan(z.y, z.x);
+    float rp1 = pow(r, power - 1.0);
+    dr = rp1 * power * dr + (JULIA ? 0.0 : 1.0);
+    float zr = rp1 * r;
+    theta = theta * power + phase.x;
+    phi = phi * power + phase.y;
+    float st = sin(theta);
+    z = zr * vec3(st * cos(phi), st * sin(phi), cos(theta)) + c;
+}
+
+void boxStep(inout vec3 z, inout float dr, vec3 c, mat3 R) {
+    float fold = fr1.y, minR2 = fr1.z, fixR2 = fr1.w, scale = fr1.x;
+    z = clamp(z, -fold, fold) * 2.0 - z;
+    float r2 = dot(z, z);
+    if (r2 < minR2) {
+        float t = fixR2 / minR2;
+        z *= t; dr *= t;
+    } else if (r2 < fixR2) {
+        float t = fixR2 / r2;
+        z *= t; dr *= t;
+    }
+    z = R * z;
+    z = z * scale + c;
+    dr = dr * abs(scale) + (JULIA ? 0.0 : 1.0);
+}
+
+float deMandelbulb(vec3 p, out vec4 trap) {
+    vec3 z = p;
+    vec3 c = JULIA ? juliaC.xyz : p;
+    float dr = 1.0;
+    float r = length(z);
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    for (int i = 0; i < iters; i++) {
+        r = max(length(z), 1e-12);
+        if (r > fr0.y) { trap.z = float(i) / float(iters); break; }
+        bulbStep(z, dr, r, c);
+        updateTrap(trap, z);
+    }
+    r = length(z);
+    return 0.5 * log(max(r, 1e-12)) * r / dr;
+}
+
+float deMandelbox(vec3 p, out vec4 trap) {
+    vec3 z = p;
+    vec3 c = JULIA ? juliaC.xyz : p;
+    float dr = 1.0;
+    mat3 R = iterRot();
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    float bail2 = fr0.y * fr0.y;
+    for (int i = 0; i < iters; i++) {
+        boxStep(z, dr, c, R);
+        updateTrap(trap, z);
+        if (dot(z, z) > bail2) { trap.z = float(i) / float(iters); break; }
+    }
+    return length(z) / abs(dr);
+}
+
+float deMenger(vec3 p, out vec4 trap) {
+    vec3 z = p;
+    float scale = fr2.x;
+    vec3 off = ifsOffset.xyz;
+    mat3 R = iterRot();
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    float s = 1.0;
+    for (int i = 0; i < iters; i++) {
+        z = abs(z);
+        if (z.x < z.y) z.xy = z.yx;
+        if (z.x < z.z) z.xz = z.zx;
+        if (z.y < z.z) z.yz = z.zy;
+        z = R * z;
+        z = scale * z - off * (scale - 1.0);
+        if (z.z < -0.5 * off.z * (scale - 1.0)) z.z += off.z * (scale - 1.0);
+        s *= scale;
+        updateTrap(trap, z);
+    }
+    vec3 d = abs(z) - vec3(1.0);
+    float box = length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0);
+    return box / s;
+}
+
+float deSierpinski(vec3 p, out vec4 trap) {
+    vec3 z = p;
+    float scale = fr2.x;
+    vec3 off = ifsOffset.xyz;
+    mat3 R = iterRot();
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    float s = 1.0;
+    for (int i = 0; i < iters; i++) {
+        if (z.x + z.y < 0.0) z.xy = -z.yx;
+        if (z.x + z.z < 0.0) z.xz = -z.zx;
+        if (z.y + z.z < 0.0) z.zy = -z.yz;
+        z = R * z;
+        z = z * scale - off * (scale - 1.0);
+        s *= scale;
+        updateTrap(trap, z);
+    }
+    // distance to a tetrahedron of the offset's size
+    float tet = (max(max(-z.x - z.y - z.z, z.x + z.y - z.z), max(-z.x + z.y + z.z, z.x - z.y + z.z)) - off.x) * 0.57735;
+    return tet / s;
+}
+
+vec4 qsqr(vec4 a) { return vec4(a.x * a.x - dot(a.yzw, a.yzw), 2.0 * a.x * a.yzw); }
+
+float deQuatJulia(vec3 p, out vec4 trap) {
+    vec4 z = vec4(p, fr2.w);
+    vec4 c = quatC;
+    float md2 = 1.0;
+    float mz2 = dot(z, z);
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    float bail2 = max(fr0.y * fr0.y, 4.0);
+    for (int i = 0; i < iters; i++) {
+        md2 *= 4.0 * mz2;
+        z = qsqr(z) + c;
+        mz2 = dot(z, z);
+        updateTrap(trap, z.xyz);
+        if (mz2 > bail2) { trap.z = float(i) / float(iters); break; }
+    }
+    return 0.25 * sqrt(mz2 / md2) * log(max(mz2, 1e-12));
+}
+
+float deHybrid(vec3 p, out vec4 trap) {
+    // Mandelbulber-style hybrid: Mandelbox iterations interleaved with Mandelbulb.
+    vec3 z = p;
+    vec3 c = JULIA ? juliaC.xyz : p;
+    float dr = 1.0;
+    mat3 R = iterRot();
+    int period = max(int(phase.z + 0.5), 1) + 1;
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    for (int i = 0; i < iters; i++) {
+        float r = max(length(z), 1e-12);
+        if (r > fr0.y) { trap.z = float(i) / float(iters); break; }
+        if (i % period == 0) boxStep(z, dr, c, R);
+        else bulbStep(z, dr, r, c);
+        updateTrap(trap, z);
+    }
+    float r = length(z);
+    return 0.5 * log(max(r, 1e-12)) * r / abs(dr);
+}
+
+float deKleinian(vec3 p, out vec4 trap) {
+    vec3 csize = ifsOffset.xyz;
+    float size = fr2.x;
+    float k = 1.0;
+    trap = vec4(1e10, 1e10, 1.0, 1e10);
+    int iters = iparams.x;
+    mat3 R = iterRot();
+    for (int i = 0; i < iters; i++) {
+        p = 2.0 * clamp(p, -csize, csize) - p;
+        float r2 = dot(p, p);
+        float f = max(size / r2, 1.0);
+        p *= f;
+        k *= f;
+        p = R * p;
+        updateTrap(trap, p);
+    }
+    float rxy = length(p.xy);
+    return max(rxy - ifsOffset.w, abs(rxy * p.z) / max(length(p), 1e-12)) / k;
+}
+
+float DE(vec3 p, out vec4 trap) {
+    if (FORMULA == F_MANDELBULB) return deMandelbulb(p, trap);
+    if (FORMULA == F_MANDELBOX) return deMandelbox(p, trap);
+    if (FORMULA == F_MENGER) return deMenger(p, trap);
+    if (FORMULA == F_SIERPINSKI) return deSierpinski(p, trap);
+    if (FORMULA == F_QUATJULIA) return deQuatJulia(p, trap);
+    if (FORMULA == F_HYBRID) return deHybrid(p, trap);
+    return deKleinian(p, trap);
+}
+
+float DEf(vec3 p) {
+    vec4 t;
+    return DE(p, t);
+}
+
+// ---------------------------------------------------------------- marching
+
+// Ray / bounding sphere. Returns false if missed.
+bool boundRange(vec3 ro, vec3 rd, out float t0, out float t1) {
+    float R = fr2.y;
+    float b = dot(ro, rd);
+    float c = dot(ro, ro) - R * R;
+    float h = b * b - c;
+    if (h < 0.0) return false;
+    h = sqrt(h);
+    t0 = max(-b - h, 0.0);
+    t1 = min(-b + h, fr2.z);
+    return t1 > t0;
+}
+
+// distOffset: distance already travelled by the ray (for reflections), so the
+// hit threshold keeps following the pixel footprint.
+bool march(vec3 ro, vec3 rd, float distOffset, out float t, out int steps, out float eps) {
+    float t0, t1;
+    t = 0.0; steps = 0; eps = 1e-6;
+    if (!boundRange(ro, rd, t0, t1)) return false;
+    t = t0;
+    float pixAng = fr0.z;
+    float stepFactor = fr0.w;
+    int maxSteps = iparams.y;
+    float d = 1e10;
+    for (steps = 0; steps < maxSteps; steps++) {
+        d = DEf(ro + rd * t);
+        eps = max((distOffset + t) * pixAng, 1e-7);
+        if (d < eps) return true;
+        t += d * stepFactor;
+        if (t > t1) return false;
+    }
+    // ran out of steps: treat near misses as hits to avoid speckles in crevices
+    return d < eps * 16.0;
+}
+
+vec3 calcNormal(vec3 p, float h) {
+    const vec2 k = vec2(1.0, -1.0);
+    return normalize(k.xyy * DEf(p + k.xyy * h) +
+                     k.yyx * DEf(p + k.yyx * h) +
+                     k.yxy * DEf(p + k.yxy * h) +
+                     k.xxx * DEf(p + k.xxx * h));
+}
+
+float softShadow(vec3 ro, vec3 rd, float eps, float k) {
+    float res = 1.0;
+    float t = eps * 4.0;
+    float tmax = fr2.y * 2.5;
+    int maxSteps = max(iparams.y / 2, 32);
+    for (int i = 0; i < maxSteps; i++) {
+        float h = DEf(ro + rd * t);
+        if (h < eps * 0.25) return 0.0;
+        res = min(res, k * h / t);
+        t += max(h * fr0.w, eps * 0.5);
+        if (t > tmax || res < 0.002) break;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+
+// Classic 5-tap distance-field occlusion.
+float aoFast(vec3 p, vec3 n, float radius) {
+    float occ = 0.0, w = 1.0;
+    for (int i = 1; i <= 5; i++) {
+        float h = radius * float(i) / 5.0;
+        float d = DEf(p + n * h);
+        occ += w * max(h - d, 0.0);
+        w *= 0.6;
+    }
+    return clamp(1.0 - 1.6 * occ / radius, 0.0, 1.0);
+}
+
+// One stochastic hemisphere ray; averaged over many samples it converges to
+// ray-traced ambient occlusion (Mandelbulber's "multi-ray AO").
+float aoRay(vec3 p, vec3 n, float radius, float eps, inout uint seed) {
+    vec3 d = cosineHemisphere(n, seed);
+    float t = eps * 3.0;
+    for (int i = 0; i < 64; i++) {
+        float h = DEf(p + d * t);
+        if (h < eps * 0.5) return clamp(t / radius, 0.0, 1.0) * 0.6;
+        t += h * fr0.w;
+        if (t > radius) return 1.0;
+    }
+    return 1.0;
+}
+
+// ---------------------------------------------------------------- shading
+
+vec3 palette(float t) {
+    return palA.rgb + palB.rgb * cos(2.0 * PI * (palC.rgb * t + palD.rgb));
+}
+
+vec3 sky(vec3 rd) {
+    float h = rd.z;
+    vec3 c = mix(skyHorizon.rgb, skyTop.rgb, pow(clamp(h, 0.0, 1.0), 0.5));
+    c = mix(c, skyHorizon.rgb * 0.35, clamp(-h * 1.5, 0.0, 1.0));
+    float sd = dot(rd, sunDir.xyz);
+    c += sunColor.rgb * 0.08 * pow(max(sd, 0.0), 24.0);
+    c += sunColor.rgb * skyHorizon.w * smoothstep(skyTop.w - 0.00025, skyTop.w + 0.00025, sd);
+    return c;
+}
+
+vec3 fogColor(vec3 rd) {
+    float sd = max(dot(rd, sunDir.xyz), 0.0);
+    return fog.rgb + sunColor.rgb * 0.25 * pow(sd, 8.0);
+}
+
+vec3 surfaceColor(vec3 p, vec3 n, vec4 trap) {
+    int mode = iparams.z;
+    float v;
+    if (mode == 0) v = sqrt(trap.x);
+    else if (mode == 1) v = trap.z;
+    else if (mode == 2) v = sqrt(trap.w);
+    else if (mode == 3) return mix(baseColor.rgb, n * 0.5 + 0.5, material.w);
+    else v = length(p);
+    vec3 pc = clamp(palette(v * material.y + material.z), 0.0, 1.0);
+    return mix(baseColor.rgb, pc, material.w);
+}
+
+// ---------------------------------------------------------------- main
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    px.y += target.z;
+    if (px.x >= target.x || px.y >= target.w) return;
+
+    bool still = state.y == 1;
+    int sampleIdx = state.x;
+    bool stochastic = still && sampleIdx > 0;
+
+    uint seed = uint(px.x) * 1973u + uint(px.y) * 9277u + uint(iparams2.w) * 26699u + 1u;
+    pcg(seed);
+    pcg(seed);
+
+    // ---- primary ray (with sub-pixel jitter and thin lens when accumulating)
+    vec2 jit = stochastic ? vec2(rnd(seed), rnd(seed)) : vec2(0.5);
+    vec2 ndc = (vec2(px) + jit) / vec2(target.xy) * 2.0 - 1.0;
+    float tanHalf = camPos.w;
+    vec3 rd = normalize(camFwd.xyz + camRight.xyz * (ndc.x * tanHalf * camRight.w) - camUp.xyz * (ndc.y * tanHalf));
+    vec3 ro = camPos.xyz;
+    if (stochastic && camUp.w > 0.0) {
+        float focus = camFwd.w;
+        vec3 fp = ro + rd * (focus / dot(rd, camFwd.xyz));
+        vec2 l = diskSample(seed) * camUp.w;
+        ro += camRight.xyz * l.x + camUp.xyz * l.y;
+        rd = normalize(fp - ro);
+    }
+
+    int aoMode = iparams.w;
+    if (aoMode == 2 && !stochastic) aoMode = 1;
+    float shadowK = 1.0 / max(sunDir.w, 0.002);
+    int bounces = iparams2.y;
+    int maxSteps = iparams.y;
+
+    vec3 col = vec3(0.0);
+    vec3 thr = vec3(1.0);
+    float dist = 0.0;
+
+    for (int b = 0; b <= bounces; b++) {
+        float t, eps;
+        int steps;
+        bool hit = march(ro, rd, dist, t, steps, eps);
+        float g = float(steps) / float(maxSteps);
+        vec3 glowC = glow.rgb * glow.w * g * g;
+
+        if (!hit) {
+            col += thr * (sky(rd) + glowC);
+            break;
+        }
+
+        vec3 p = ro + rd * t;
+        vec4 trap;
+        DE(p, trap);
+        vec3 n = calcNormal(p, eps * 0.5);
+        float camDist = dist + t;
+        vec3 albedo = surfaceColor(p, n, trap);
+
+        // sun with soft shadows; when accumulating, the sun direction is jittered
+        // inside its disk so the averaged shadows become physically soft.
+        vec3 L = sunDir.xyz;
+        if (stochastic) {
+            vec3 j = cosineHemisphere(L, seed);
+            L = normalize(mix(L, j, clamp(sunDir.w, 0.0, 0.5)));
+        }
+        float diff = max(dot(n, L), 0.0);
+        float sh = 1.0;
+        if (iparams2.x != 0 && diff > 0.0) {
+            sh = softShadow(p + n * eps * 2.0, L, eps, stochastic ? shadowK * 4.0 : shadowK);
+        }
+
+        float ao = 1.0;
+        float aoRadius = baseColor.w * camDist;
+        if (aoMode == 1) ao = aoFast(p, n, aoRadius);
+        else if (aoMode == 2) ao = aoRay(p + n * eps, n, aoRadius * 3.0, eps, seed);
+        ao = mix(1.0, ao, ambient.w);
+
+        vec3 V = -rd;
+        vec3 H = normalize(L + V);
+        float shin = headlight.w;
+        float spec = pow(max(dot(n, H), 0.0), shin) * sunColor.w * diff;
+
+        // camera headlight
+        vec3 Lh = normalize(camPos.xyz - p);
+        float dh = max(dot(n, Lh), 0.0);
+        float specH = pow(max(dot(n, normalize(Lh + V)), 0.0), shin) * sunColor.w;
+
+        vec3 emission = trapEmit.rgb * exp(-trap.y * trapEmit.w);
+
+        vec3 c = albedo * (sunColor.rgb * diff * sh + headlight.rgb * dh + ambient.rgb * ao)
+               + sunColor.rgb * spec * sh + headlight.rgb * specH * 0.5
+               + emission;
+
+        // volumetric fog
+        float fogAmt = 1.0 - exp(-camDist * fog.w);
+        c = mix(c, fogColor(rd), fogAmt);
+        c += glowC;
+
+        float refl = material.x;
+        float F = 0.0;
+        if (refl > 0.0 && b < bounces) {
+            float cosT = max(dot(n, V), 0.0);
+            F = refl + (1.0 - refl) * pow(1.0 - cosT, 5.0);
+            F *= (1.0 - fogAmt);
+        }
+        col += thr * c * (1.0 - F);
+        thr *= F;
+        if (max(thr.r, max(thr.g, thr.b)) < 0.01) break;
+
+        ro = p + n * eps * 3.0;
+        rd = reflect(rd, n);
+        dist = camDist;
+    }
+
+    if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
+    col = min(col, vec3(64.0));
+
+    if (still) {
+        vec3 acc = col;
+        if (sampleIdx > 0) {
+            vec3 prev = imageLoad(accumImg, px).rgb;
+            acc = prev + (col - prev) / float(sampleIdx + 1);
+        }
+        imageStore(accumImg, px, vec4(acc, 1.0));
+    } else {
+        imageStore(previewImg, px, vec4(col, 1.0));
+    }
+}

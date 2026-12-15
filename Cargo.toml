@@ -1,0 +1,46 @@
+[package]
+name = "fracteal"
+version = "0.1.0"
+edition = "2021"
+description = "FracTeal: real-time Vulkan 3D fractal explorer (Mandelbulb, Mandelbox, IFS...) for Android and desktop"
+license = "MIT"
+
+[lib]
+name = "fracteal"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "fracteal"
+path = "src/main.rs"
+
+[dependencies]
+ash = "0.38"
+ash-window = "0.13"
+raw-window-handle = "0.6"
+egui = { version = "0.38", features = ["bytemuck", "default_fonts"] }
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+png = "0.18"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
+egui-winit = { version = "0.38", default-features = false, features = ["android-native-activity"] }
+android_logger = "0.15"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+winit = "0.30.13"
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = false
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
