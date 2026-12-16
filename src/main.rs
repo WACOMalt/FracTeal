@@ -57,8 +57,34 @@ fn main() {
         return;
     }
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
-    app::run(event_loop, std::env::current_dir().unwrap_or_default());
+    app::run(event_loop, photo_dir());
 }
 
 #[cfg(target_os = "android")]
 fn main() {}
+
+/// Where the Photo button saves: `$FRACTEAL_PHOTO_DIR`, else
+/// `<XDG pictures dir>/FracTeal`, else the working directory.
+#[cfg(not(target_os = "android"))]
+fn photo_dir() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if let Some(d) = std::env::var_os("FRACTEAL_PHOTO_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let pictures = std::env::var_os("XDG_PICTURES_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // ~/.config/user-dirs.dirs: XDG_PICTURES_DIR="$HOME/Pictures"
+            let home = home.as_ref()?;
+            let cfg = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).ok()?;
+            let line = cfg.lines().find(|l| l.starts_with("XDG_PICTURES_DIR="))?;
+            let v = line.split_once('=')?.1.trim().trim_matches('"');
+            Some(PathBuf::from(v.replace("$HOME", &home.to_string_lossy())))
+        })
+        .or_else(|| home.map(|h| h.join("Pictures")));
+    match pictures {
+        Some(p) => p.join("FracTeal"),
+        None => std::env::current_dir().unwrap_or_default(),
+    }
+}

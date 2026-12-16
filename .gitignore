@@ -2,6 +2,7 @@
 /dist
 *.png
 !docs/*.png
+!assets/*.png
 !android/app/src/main/res/**/*.png
 *.jks
 *.keystore

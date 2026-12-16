@@ -68,9 +68,9 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
 
 ## Install
 
-Every push to `main` builds a signed APK with GitHub Actions. Download the
-`fracteal-apk` artifact from the latest run in the **Actions** tab, or from a
-release, then:
+Every push to `main` builds a signed APK and a Linux AppImage with GitHub
+Actions. Download `fracteal-apk` or `fracteal-appimage` from the latest run in
+the **Actions** tab, or take them from a release. For the APK:
 
 ```sh
 adb install -r fracteal.apk
@@ -104,6 +104,18 @@ The app is a pure `NativeActivity` with no Java code. It needs Android 8.0+
 ```sh
 adb pull /sdcard/Android/data/dev.fracteal.app/files/
 ```
+
+## Linux AppImage
+
+```sh
+./scripts/build-appimage.sh        # → dist/FracTeal-x86_64.AppImage
+chmod +x FracTeal-x86_64.AppImage && ./FracTeal-x86_64.AppImage
+```
+
+The AppImage contains only the FracTeal binary. It needs a Vulkan driver on
+the system (Mesa RADV/ANV, or the NVIDIA driver) and glibc 2.35 or newer for
+the CI build. Photos go to `~/Pictures/FracTeal` (or `$FRACTEAL_PHOTO_DIR`).
+Tagged releases include the AppImage next to the APK.
 
 ## Desktop (development)
 

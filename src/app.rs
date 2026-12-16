@@ -48,6 +48,18 @@ pub fn build_globals(m: &Model, plan: &FramePlan, screen: (u32, u32)) -> GpuGlob
     g
 }
 
+/// The 64 px app icon, for window managers that show `_NET_WM_ICON` (X11).
+#[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+fn window_icon() -> Option<winit::window::Icon> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/fracteal-64.png")[..]));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 pub fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     let file = std::fs::File::create(path)?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
@@ -127,9 +139,18 @@ impl App {
 
     fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         if self.window.is_none() {
-            let attrs = Window::default_attributes()
+            #[allow(unused_mut)]
+            let mut attrs = Window::default_attributes()
                 .with_title("FracTeal")
                 .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+            #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+            {
+                use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+                // App id / WM_CLASS "fracteal" matches fracteal.desktop.
+                attrs = WindowAttributesExtWayland::with_name(attrs, "fracteal", "fracteal");
+                attrs = WindowAttributesExtX11::with_name(attrs, "fracteal", "fracteal");
+                attrs = attrs.with_window_icon(window_icon());
+            }
             let window = Arc::new(event_loop.create_window(attrs)?);
             let max_tex = 4096;
             self.egui_state = Some(egui_winit::State::new(
