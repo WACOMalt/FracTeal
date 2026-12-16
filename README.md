@@ -38,8 +38,10 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
   plane), normals or radius.
 - Orbit-trap emission ("fake lights"), volumetric fog with sun scattering, a
   step-count glow, and a sky gradient with a sun disk.
-- Thin-lens depth of field with sub-pixel jitter anti-aliasing. Double-tap to set
-  the focus on a surface.
+- Thin-lens depth of field with sub-pixel jitter anti-aliasing. The blur is set
+  relative to the focus distance, so it behaves the same at every zoom depth.
+  Double-tap (or "Focus on centre") focuses on a surface; the focus and blur
+  sliders have no upper or lower limit and accept values like `1e-6`.
 - ACES / filmic / Reinhard tone mapping, plus exposure, contrast, saturation,
   vignette, gamma and dithering.
 
@@ -125,6 +127,7 @@ cargo run --release -- --list-presets
 cargo run --release -- --headless --preset 5 --size 1920x1080 --samples 256 --out cathedral.png
 cargo run --release -- --headless --preset 0 --cam 0,-0.95,0.95 --target 0,-0.45,0.55 --out closeup.png
 cargo run --release -- --headless --preset 0 --ui --out ui.png   # render with the UI panel
+cargo run --release -- --headless --preset 1 --dof 0.04 --focus auto --samples 128 --out dof.png
 ```
 
 Set `MB_VALIDATION=1` to enable the Khronos validation layer, and `MB_NO_VSYNC=1`

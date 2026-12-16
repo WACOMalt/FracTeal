@@ -31,7 +31,7 @@ pub fn build_globals(m: &Model, plan: &FramePlan, screen: (u32, u32)) -> GpuGlob
     let aspect = screen.0 as f32 / screen.1.max(1) as f32;
     g.cam_pos = cam.pos.extend(tan_half).to_array();
     g.cam_right = cam.right().extend(aspect).to_array();
-    g.cam_up = cam.up().extend(p.aperture).to_array();
+    g.cam_up = cam.up().extend(p.dof_blur * p.focus_dist).to_array();
     g.cam_fwd = cam.forward().extend(p.focus_dist).to_array();
     g.screen = [screen.0 as i32, screen.1 as i32, 0, 0];
     g.target = plan.target;
@@ -359,21 +359,23 @@ impl App {
             m.camera.pos += if len > max { step * (max / len) } else { step };
         }
 
-        for tap in g.double_taps {
-            if m.tap_to_focus {
-                let size = Vec2::new(screen.0 as f32, screen.1 as f32);
-                let rd = m.camera.ray(tap, size, m.params.fov_deg);
-                let pix = m.params.fov_deg.to_radians() / size.y;
-                match cf.raycast(m.camera.pos, rd, pix) {
-                    Some(t) => {
-                        m.params.focus_dist = t;
-                        if m.params.aperture == 0.0 {
-                            m.params.aperture = (t * 0.02).max(1e-5);
-                        }
-                        m.notify(format!("Focus distance {t:.4}"));
+        let size = Vec2::new(screen.0 as f32, screen.1 as f32);
+        let mut focus_at: Vec<Vec2> = if m.tap_to_focus { g.double_taps } else { Vec::new() };
+        if std::mem::take(&mut m.req_focus_center) {
+            focus_at.push(size * 0.5);
+        }
+        for px in focus_at {
+            let rd = m.camera.ray(px, size, m.params.fov_deg);
+            let pix = m.params.fov_deg.to_radians() / size.y;
+            match cf.raycast(m.camera.pos, rd, pix) {
+                Some(t) => {
+                    m.params.focus_dist = t;
+                    if m.params.dof_blur == 0.0 {
+                        m.params.dof_blur = 0.02;
                     }
-                    None => m.notify("Nothing to focus on there"),
+                    m.notify(format!("Focus distance {}", ui::fmt_num(t as f64)));
                 }
+                None => m.notify("Nothing to focus on there"),
             }
         }
     }

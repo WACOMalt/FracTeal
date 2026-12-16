@@ -183,7 +183,9 @@ pub struct Params {
 
     // ---- lens / post
     pub fov_deg: f32,
-    pub aperture: f32,
+    /// Depth-of-field strength: lens radius as a fraction of `focus_dist`.
+    /// Relative, so a setting looks the same at every zoom depth. 0 = off.
+    pub dof_blur: f32,
     pub focus_dist: f32,
     pub exposure: f32,
     pub contrast: f32,
@@ -261,7 +263,7 @@ impl Default for Params {
             sun_disk_intensity: 8.0,
 
             fov_deg: 55.0,
-            aperture: 0.0,
+            dof_blur: 0.0,
             focus_dist: 2.0,
             exposure: 1.0,
             contrast: 1.05,

@@ -40,6 +40,8 @@ pub struct Model {
     pub presets: Vec<Preset>,
     /// Set by the UI, consumed by the app.
     pub req_screenshot: bool,
+    /// Set focus to the surface under the screen centre (handled by the app).
+    pub req_focus_center: bool,
     /// -1..1 while the on-screen fly buttons are held.
     pub hold_move: f32,
 }
@@ -64,6 +66,7 @@ impl Default for Model {
             message: None,
             presets,
             req_screenshot: false,
+            req_focus_center: false,
             hold_move: 0.0,
         }
     }
@@ -141,6 +144,50 @@ fn sl(ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, label: &
 fn sl_log(ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, label: &str) -> bool {
     ui.add(Slider::new(v, r).logarithmic(true).text(label)).changed()
 }
+/// Number with 4 significant digits; scientific notation outside 0.001..100000.
+pub fn fmt_num(v: f64) -> String {
+    let a = v.abs();
+    if v == 0.0 {
+        "0".into()
+    } else if !(1e-3..1e5).contains(&a) {
+        format!("{v:.3e}")
+    } else {
+        let decimals = (3 - a.log10().floor() as i32).clamp(0, 6) as usize;
+        format!("{v:.decimals$}")
+    }
+}
+
+/// Logarithmic slider for scale-dependent values. The range only sets where the
+/// handle sits: typed or dragged values can go past it (min_positive keeps the
+/// value above 0), and the value box accepts scientific notation such as 1e-6.
+/// The ×0.9 / ×1.1 buttons step finely, which is easier than dragging on a phone.
+fn sl_free(ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, min_positive: f32, label: &str) -> bool {
+    let mut changed = false;
+    // Label and fine-step buttons on one row, the slider below: fits a phone.
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (txt, f) in [("×0.9", 0.9), ("×1.1", 1.1)] {
+            if ui.small_button(txt).clicked() {
+                *v *= f;
+                changed = true;
+            }
+        }
+    });
+    changed |= ui
+        .add(
+            Slider::new(v, r)
+                .logarithmic(true)
+                .clamping(egui::SliderClamping::Never)
+                .custom_formatter(|n, _| fmt_num(n))
+                .custom_parser(|s| s.trim().parse::<f64>().ok()),
+        )
+        .changed();
+    if changed && *v < min_positive {
+        *v = min_positive;
+    }
+    changed
+}
+
 fn sl_i(ui: &mut egui::Ui, v: &mut i32, r: std::ops::RangeInclusive<i32>, label: &str) -> bool {
     ui.add(Slider::new(v, r).text(label)).changed()
 }
@@ -438,11 +485,17 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
         });
         let p = &mut m.params;
         sl(ui, &mut p.fov_deg, 10.0..=120.0, "field of view");
-        sl_log(ui, &mut p.aperture, 0.0001..=0.2, "aperture (DOF)");
-        if ui.button("No depth of field").clicked() {
-            p.aperture = 0.0;
-        }
-        sl_log(ui, &mut p.focus_dist, 0.001..=50.0, "focus distance");
+        ui.label("Depth of field");
+        sl_free(ui, &mut p.dof_blur, 0.0005..=0.5, 0.0, "blur");
+        sl_free(ui, &mut p.focus_dist, 1e-6..=50.0, 1e-9, "focus distance");
+        ui.horizontal(|ui| {
+            if ui.button("Focus on centre").clicked() {
+                m.req_focus_center = true;
+            }
+            if ui.button("No depth of field").clicked() {
+                m.params.dof_blur = 0.0;
+            }
+        });
         ui.checkbox(&mut m.tap_to_focus, "Double-tap sets focus");
         sl_log(ui, &mut m.move_speed, 0.1..=10.0, "move speed");
         sl_log(ui, &mut m.look_sensitivity, 0.2..=5.0, "look sensitivity");

@@ -71,7 +71,7 @@ pub fn presets() -> Vec<Preset> {
     p.fog_color = [0.85, 0.7, 0.6];
     p.sun_azimuth = 120.0;
     p.sun_elevation = 35.0;
-    p.aperture = 0.003;
+    p.dof_blur = 0.005;
     p.focus_dist = 0.6;
     v.push(Preset { name: "Bulb canyon", camera: cam([0.0, -0.95, 0.95], [0.0, -0.45, 0.55]), params: p });
 

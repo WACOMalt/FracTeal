@@ -4,6 +4,7 @@
 //!   fracteal --headless [--preset N] [--size WxH] [--samples N]
 //!                       [--out file.png] [--ui] [--interactive SCALE]
 //!                       [--cam x,y,z] [--target x,y,z]
+//!                       [--dof BLUR] [--focus DIST|auto]
 //!   fracteal --list-presets
 
 #[cfg(not(target_os = "android"))]
@@ -31,11 +32,34 @@ fn main() {
         };
         let cam = vec3("--cam");
         let target = vec3("--target");
-        let tweak: Option<Box<dyn Fn(&mut fracteal::ui::Model)>> = if cam.is_some() || target.is_some() {
+        // --dof BLUR (fraction of the focus distance), --focus DIST|auto
+        let dof: Option<f32> = get("--dof").and_then(|s| s.parse().ok());
+        let focus = get("--focus");
+        let tweak: Option<Box<dyn Fn(&mut fracteal::ui::Model)>> = if cam.is_some() || target.is_some() || dof.is_some() || focus.is_some() {
             Some(Box::new(move |m| {
-                let pos = cam.unwrap_or(m.camera.pos);
-                let tgt = target.unwrap_or(pos + m.camera.forward());
-                m.camera = fracteal::camera::Camera::look_at(pos, tgt);
+                if cam.is_some() || target.is_some() {
+                    let pos = cam.unwrap_or(m.camera.pos);
+                    let tgt = target.unwrap_or(pos + m.camera.forward());
+                    m.camera = fracteal::camera::Camera::look_at(pos, tgt);
+                }
+                if let Some(b) = dof {
+                    m.params.dof_blur = b;
+                }
+                match focus.as_deref() {
+                    Some("auto") => {
+                        let cf = fracteal::fractal_cpu::CpuFractal::new(&m.params);
+                        let pix = m.params.fov_deg.to_radians() / 1080.0;
+                        match cf.raycast(m.camera.pos, m.camera.forward(), pix) {
+                            Some(t) => {
+                                m.params.focus_dist = t;
+                                eprintln!("focus distance {}", fracteal::ui::fmt_num(t as f64));
+                            }
+                            None => eprintln!("--focus auto: nothing under the centre"),
+                        }
+                    }
+                    Some(d) => m.params.focus_dist = d.parse().unwrap_or(m.params.focus_dist),
+                    None => {}
+                }
             }))
         } else {
             None
