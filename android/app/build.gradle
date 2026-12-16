@@ -17,7 +17,7 @@ android {
         targetSdk 35
         // CI passes -PversionCode=<run number> so each build installs over the last.
         versionCode((project.findProperty('versionCode') ?: '1') as int)
-        versionName '0.1.0'
+        versionName '0.1.1'
         ndk { abiFilters(*rustAbis) }
     }
 

@@ -32,6 +32,8 @@ pub struct Model {
     pub ui_scale: f32,
     pub panel_open: bool,
     pub show_stats: bool,
+    /// Areas covered by the camera cutout, `[left, top, right, bottom]` in points.
+    pub safe: [f32; 4],
     pub tap_to_focus: bool,
     pub stats: Stats,
     pub message: Option<(String, Instant)>,
@@ -56,6 +58,7 @@ impl Default for Model {
             ui_scale: 1.0,
             panel_open: false,
             show_stats: true,
+            safe: [0.0; 4],
             tap_to_focus: true,
             stats: Stats::default(),
             message: None,
@@ -163,13 +166,32 @@ fn combo(ui: &mut egui::Ui, label: &str, v: &mut i32, names: &[&str]) {
         });
 }
 
+/// The stats line, e.g. "74 fps · 28.4 ms · refining 16/256".
+fn stats_text(m: &Model) -> RichText {
+    let s = &m.stats;
+    let mode = if s.interactive {
+        format!("{:.0}% res", s.scale * 100.0)
+    } else if s.sample >= m.quality.max_samples {
+        "done".to_string()
+    } else {
+        format!("refining {}/{}", s.sample, m.quality.max_samples)
+    };
+    let gpu = if s.timestamps { format!(" · {:.1} ms", s.gpu_ms) } else { String::new() };
+    RichText::new(format!("{:.0} fps{gpu} · {mode}", s.fps)).monospace().color(Color32::from_rgb(170, 214, 208))
+}
+
 /// Draws the whole UI. `ui` is egui's root Ui.
 pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
     let ctx = ui.ctx().clone();
 
-    // ---- top bar: menu toggle + stats
-    egui::Area::new(egui::Id::unique("topbar"))
-        .anchor(Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
+    let screen = ctx.content_rect();
+    let [safe_l, safe_t, safe_r, safe_b] = m.safe;
+    // Narrow (portrait phone): stats go on their own row under the buttons.
+    let narrow = screen.width() - safe_l - safe_r < 560.0;
+
+    // ---- top bar: wordmark, menu toggle, photo, stats
+    let bar = egui::Area::new(egui::Id::unique("topbar"))
+        .anchor(Align2::LEFT_TOP, egui::vec2(8.0 + safe_l, 8.0 + safe_t))
         .show(&ctx, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(4, 20, 22, 170))
@@ -177,6 +199,7 @@ pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
                 .corner_radius(10)
                 .inner_margin(6)
                 .show(ui, |ui| {
+                    let stats = m.show_stats.then(|| stats_text(m));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Frac").strong().size(18.0).color(Color32::WHITE));
                         ui.add_space(-ui.spacing().item_spacing.x);
@@ -189,27 +212,22 @@ pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
                         if ui.add(egui::Button::new("Photo").min_size(egui::vec2(56.0, 34.0))).clicked() {
                             m.req_screenshot = true;
                         }
-                        if m.show_stats {
-                            let s = &m.stats;
-                            let mode = if s.interactive {
-                                format!("{:.0}% res", s.scale * 100.0)
-                            } else if s.sample >= m.quality.max_samples {
-                                "done".to_string()
-                            } else {
-                                format!("refining {}/{}", s.sample, m.quality.max_samples)
-                            };
-                            let gpu = if s.timestamps { format!(" | gpu {:.1} ms", s.gpu_ms) } else { String::new() };
-                            ui.label(RichText::new(format!("{:.0} fps{gpu} | {mode}", s.fps)).monospace().color(Color32::from_rgb(170, 214, 208)));
+                        if let (Some(t), false) = (&stats, narrow) {
+                            ui.label(t.clone());
                         }
                     });
+                    if let (Some(t), true) = (stats, narrow) {
+                        ui.label(t);
+                    }
                 });
         });
+    let bar_bottom = bar.response.rect.bottom();
 
     // ---- toast
     if let Some((msg, t)) = &m.message {
         if t.elapsed() < Duration::from_secs(4) {
             egui::Area::new(egui::Id::unique("toast"))
-                .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0 - safe_b))
                 .show(&ctx, |ui| {
                     egui::Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 190))
@@ -227,7 +245,7 @@ pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
     m.hold_move = 0.0;
     if m.cam_mode == CamMode::Fly {
         egui::Area::new(egui::Id::unique("flybuttons"))
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -36.0))
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0 - safe_r, -36.0 - safe_b))
             .show(&ctx, |ui| {
                 ui.vertical(|ui| {
                     let big = egui::vec2(76.0, 56.0);
@@ -248,13 +266,14 @@ pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
         return;
     }
 
-    let screen = ctx.content_rect();
-    let width = (screen.width() - 16.0).min(380.0);
+    let width = (screen.width() - safe_l - safe_r - 16.0).min(380.0);
+    let top = bar_bottom - screen.top() + 8.0;
+    let height = (screen.height() - top - safe_b - 14.0).max(120.0);
     egui::Window::new("Settings")
-        .anchor(Align2::LEFT_TOP, egui::vec2(8.0, 62.0))
+        .anchor(Align2::LEFT_TOP, egui::vec2(8.0 + safe_l, top))
         .default_width(width)
-        .max_height(screen.height() - 76.0)
-        .default_height(screen.height() - 76.0)
+        .max_height(height)
+        .default_height(height)
         .resizable(false)
         .collapsible(false)
         .vscroll(true)

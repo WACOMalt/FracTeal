@@ -2,8 +2,8 @@
 <resources>
     <style name="AppTheme" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <item name="android:windowBackground">@color/fracteal_deep</item>
-        <item name="android:windowLayoutInDisplayCutoutMode">never</item>
-        <!-- targetSdk 35 forces edge-to-edge; opt out so the UI avoids cutouts/system bars -->
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <!-- targetSdk 35 forces edge-to-edge; opt out and keep the classic fullscreen layout -->
         <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
     </style>
 </resources>

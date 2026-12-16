@@ -115,7 +115,8 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
             // advance time so window fade-in animations finish
             let raw = egui::RawInput {
                 time: Some(i as f64 * 2.0),
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                // in points: the zoom factor makes one point `ppp` pixels
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32) / ppp)),
                 ..Default::default()
             };
             let out = ctx.run_ui(raw, |ui| ui::draw(ui, &mut model));

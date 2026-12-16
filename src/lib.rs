@@ -3,6 +3,8 @@
 //! The same code runs on desktop (Linux / Windows / macOS via MoltenVK) for
 //! development, and can render headlessly to PNG.
 
+#[cfg(target_os = "android")]
+pub mod android_insets;
 pub mod app;
 pub mod camera;
 pub mod egui_painter;
@@ -32,6 +34,7 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
         .or_else(|| android_app.internal_data_path())
         .unwrap_or_else(|| std::path::PathBuf::from("/sdcard/Download"));
     log::info!("FracTeal starting, data dir {}", data_dir.display());
+    android_insets::init(&android_app);
     let event_loop = winit::event_loop::EventLoop::builder()
         .with_android_app(android_app)
         .build()

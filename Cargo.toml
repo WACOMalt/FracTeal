@@ -1,6 +1,6 @@
 [package]
 name = "fracteal"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "FracTeal: real-time Vulkan 3D fractal explorer (Mandelbulb, Mandelbox, IFS...) for Android and desktop"
 license = "MIT"
@@ -27,6 +27,7 @@ png = "0.18"
 winit = { version = "0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
 egui-winit = { version = "0.38", default-features = false, features = ["android-native-activity"] }
 android_logger = "0.15"
+jni = "0.22"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 winit = "0.30.13"

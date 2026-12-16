@@ -84,6 +84,8 @@ pub struct App {
     last_globals: GpuGlobals,
     last_frame: Instant,
     fps_ema: f32,
+    /// Frames until the cutout insets are read again (0 = now).
+    insets_in: u32,
     gpu_ms_ema: f32,
     data_dir: PathBuf,
     fatal: Option<String>,
@@ -116,6 +118,7 @@ impl App {
             last_globals: GpuGlobals::default(),
             last_frame: Instant::now(),
             fps_ema: 0.0,
+            insets_in: 0,
             gpu_ms_ema: 0.0,
             data_dir,
             fatal: None,
@@ -222,6 +225,24 @@ impl App {
             .layer_id_at(p)
             .map(|l| l.order != egui::Order::Background)
             .unwrap_or(false)
+    }
+
+    /// Re-reads the camera-cutout insets now and then (they change with rotation).
+    fn update_safe_insets(&mut self) {
+        if self.insets_in > 0 {
+            self.insets_in -= 1;
+            return;
+        }
+        self.insets_in = 30;
+        #[cfg(target_os = "android")]
+        if let Some(px) = crate::android_insets::cutout_insets() {
+            let ppp = self.egui_ctx.pixels_per_point();
+            let pt = px.map(|v| v / ppp);
+            if pt != self.model.safe {
+                log::info!("cutout insets (px) l{} t{} r{} b{}", px[0], px[1], px[2], px[3]);
+                self.model.safe = pt;
+            }
+        }
     }
 
     fn screen_size(&self) -> (u32, u32) {
@@ -386,6 +407,7 @@ impl App {
 
         // ---- UI
         self.egui_ctx.set_zoom_factor(self.model.ui_scale);
+        self.update_safe_insets();
         let raw = self.egui_state.as_mut().unwrap().take_egui_input(&window);
         let model = &mut self.model;
         let out = self.egui_ctx.run_ui(raw, |ui| ui::draw(ui, model));
@@ -504,6 +526,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.needs_recreate = true;
+                self.insets_in = 0;
                 window.request_redraw();
             }
             WindowEvent::Touch(t) => {
