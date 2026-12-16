@@ -52,7 +52,11 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cd android
-          ./gradlew assembleRelease --no-daemon -PversionCode=${{ github.run_number }}
+          # Minutes since 2025-01-01: always increases, unlike run_number, which
+          # restarts when the workflow is renamed. Android refuses lower codes.
+          VERSION_CODE=$(( ($(date +%s) - 1735689600) / 60 ))
+          echo "versionCode $VERSION_CODE"
+          ./gradlew assembleRelease --no-daemon -PversionCode=$VERSION_CODE
           cp app/build/outputs/apk/release/app-release.apk ../fracteal.apk
 
       - uses: actions/upload-artifact@v4
