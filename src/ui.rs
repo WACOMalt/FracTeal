@@ -557,11 +557,10 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
     });
 
     ui.separator();
-    ui.label(
-        RichText::new(
-            "1 finger: look / orbit   2 fingers: pinch = move, drag = pan, twist = roll   double tap: focus",
-        )
-        .small()
-        .color(Color32::GRAY),
-    );
+    #[cfg(target_os = "android")]
+    let help = "1 finger: look / orbit   2 fingers: pinch = move, drag = pan, twist = roll   double tap: focus";
+    #[cfg(not(target_os = "android"))]
+    let help = "Left-drag: look / orbit   right-drag: pan   wheel or W/S: move   A/D: strafe   R/F: up/down   \
+                arrows: turn   Q/E: roll (horizon unlocked)   Shift: faster   double-click: focus   P: photo";
+    ui.label(RichText::new(help).small().color(Color32::GRAY));
 }

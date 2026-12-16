@@ -91,6 +91,8 @@ pub struct App {
     keys: HashSet<KeyCode>,
     mouse_pos: Vec2,
     mouse_drag: Option<(MouseButton, bool)>,
+    /// Double-click detection for the left mouse button (focus, like double tap).
+    mouse_taps: crate::camera::TapDetector,
 
     last_render: Option<(Params, Camera)>,
     last_globals: GpuGlobals,
@@ -126,6 +128,7 @@ impl App {
             keys: HashSet::new(),
             mouse_pos: Vec2::ZERO,
             mouse_drag: None,
+            mouse_taps: Default::default(),
             last_render: None,
             last_globals: GpuGlobals::default(),
             last_frame: Instant::now(),
@@ -580,8 +583,21 @@ impl ApplicationHandler for App {
                 ElementState::Pressed => {
                     let ours = !resp.consumed && !self.over_ui(self.mouse_pos);
                     self.mouse_drag = Some((button, ours));
+                    if button == MouseButton::Left {
+                        if ours {
+                            self.mouse_taps.press(self.mouse_pos);
+                        } else {
+                            self.mouse_taps.cancel();
+                        }
+                    }
                 }
-                ElementState::Released => self.mouse_drag = None,
+                ElementState::Released => {
+                    if button == MouseButton::Left && self.mouse_taps.release(self.mouse_pos) {
+                        self.touches.gestures.double_taps.push(self.mouse_pos);
+                        window.request_redraw();
+                    }
+                    self.mouse_drag = None;
+                }
             },
             WindowEvent::MouseWheel { delta, .. } => {
                 if !self.over_ui(self.mouse_pos) {

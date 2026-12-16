@@ -113,10 +113,48 @@ struct Touch {
     ignored: bool,
 }
 
+/// Tells taps (short presses that barely move) apart from drags, and pairs
+/// two taps close in time and place into a double tap. Used for touch and
+/// for the mouse's left button.
+#[derive(Default)]
+pub struct TapDetector {
+    down: Option<(Instant, Vec2)>,
+    last_tap: Option<(Instant, Vec2)>,
+}
+
+impl TapDetector {
+    pub fn press(&mut self, pos: Vec2) {
+        self.down = Some((Instant::now(), pos));
+    }
+
+    /// Forgets a press, e.g. when a second finger joins the gesture.
+    pub fn cancel(&mut self) {
+        self.down = None;
+    }
+
+    /// Ends the press at `pos`. Returns true when this completes a double tap.
+    pub fn release(&mut self, pos: Vec2) -> bool {
+        let Some((t0, p0)) = self.down.take() else { return false };
+        let now = Instant::now();
+        let is_tap = now - t0 < Duration::from_millis(300) && (pos - p0).length() < 24.0;
+        if !is_tap {
+            return false;
+        }
+        if let Some((when, p)) = self.last_tap {
+            if now - when < Duration::from_millis(400) && (p - pos).length() < 60.0 {
+                self.last_tap = None;
+                return true;
+            }
+        }
+        self.last_tap = Some((now, pos));
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct TouchTracker {
     touches: HashMap<u64, Touch>,
-    last_tap: Option<(Instant, Vec2)>,
+    taps: TapDetector,
     pub gestures: Gestures,
 }
 
@@ -175,19 +213,11 @@ impl TouchTracker {
         if t.ignored || !self.touches.is_empty() {
             return;
         }
-        let now = Instant::now();
-        let is_tap = now - t.start_time < Duration::from_millis(300) && (t.pos - t.start).length() < 24.0;
-        if !is_tap {
-            return;
+        // Time the tap from when this finger went down.
+        self.taps.down = Some((t.start_time, t.start));
+        if self.taps.release(t.pos) {
+            self.gestures.double_taps.push(t.pos);
         }
-        if let Some((when, p)) = self.last_tap {
-            if now - when < Duration::from_millis(400) && (p - t.pos).length() < 60.0 {
-                self.gestures.double_taps.push(t.pos);
-                self.last_tap = None;
-                return;
-            }
-        }
-        self.last_tap = Some((now, t.pos));
     }
 
     pub fn cancel_all(&mut self) {
@@ -196,5 +226,57 @@ impl TouchTracker {
 
     pub fn take(&mut self) -> Gestures {
         std::mem::take(&mut self.gestures)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tap(t: &mut TouchTracker, id: u64, pos: Vec2) {
+        t.start(id, pos, false);
+        t.end(id);
+    }
+
+    #[test]
+    fn two_quick_taps_make_a_double_tap() {
+        let mut t = TouchTracker::default();
+        tap(&mut t, 1, Vec2::new(100.0, 100.0));
+        tap(&mut t, 2, Vec2::new(105.0, 98.0));
+        assert_eq!(t.take().double_taps, vec![Vec2::new(105.0, 98.0)]);
+    }
+
+    #[test]
+    fn slow_far_or_ui_taps_do_not() {
+        let mut t = TouchTracker::default();
+        tap(&mut t, 1, Vec2::new(100.0, 100.0));
+        std::thread::sleep(Duration::from_millis(450));
+        tap(&mut t, 2, Vec2::new(100.0, 100.0));
+        assert!(t.take().double_taps.is_empty(), "too slow");
+
+        let mut t = TouchTracker::default();
+        tap(&mut t, 1, Vec2::new(100.0, 100.0));
+        tap(&mut t, 2, Vec2::new(300.0, 100.0));
+        assert!(t.take().double_taps.is_empty(), "too far apart");
+
+        let mut t = TouchTracker::default();
+        t.start(1, Vec2::new(100.0, 100.0), true);
+        t.end(1);
+        t.start(2, Vec2::new(100.0, 100.0), true);
+        t.end(2);
+        assert!(t.take().double_taps.is_empty(), "on the UI");
+    }
+
+    #[test]
+    fn mouse_double_click() {
+        let mut d = TapDetector::default();
+        let p = Vec2::new(10.0, 10.0);
+        d.press(p);
+        assert!(!d.release(p));
+        d.press(p);
+        assert!(d.release(p));
+        // a drag is not a click
+        d.press(p);
+        assert!(!d.release(p + Vec2::new(50.0, 0.0)));
     }
 }

@@ -66,7 +66,8 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
   horizon is unlocked). Double-tap sets the focus. The **Fwd** / **Back**
   buttons fly continuously.
 - Desktop: left-drag looks, right-drag pans, the wheel moves, WASD/R/F flies,
-  the arrow keys turn, Shift goes faster, and P takes a screenshot.
+  the arrow keys turn, Q/E roll (horizon unlocked), Shift goes faster,
+  double-click sets the focus, and P takes a screenshot.
 
 ## Install
 
