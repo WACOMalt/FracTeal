@@ -14,6 +14,7 @@ pub mod headless;
 pub mod params;
 pub mod presets;
 pub mod renderer;
+pub mod scenes;
 pub mod scheduler;
 pub mod swapchain;
 pub mod ui;
@@ -39,5 +40,6 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
         .with_android_app(android_app)
         .build()
         .expect("failed to create event loop");
-    app::run(event_loop, data_dir);
+    let scenes_dir = data_dir.join("scenes");
+    app::run(event_loop, data_dir, Some(scenes_dir));
 }

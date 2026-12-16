@@ -47,7 +47,7 @@ pub struct GpuGlobals {
     pub post2: [f32; 4],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Formula {
     Mandelbulb = 0,
     Mandelbox = 1,
@@ -109,7 +109,10 @@ pub const PALETTES: [Palette; 10] = [
     Palette { name: "Bone", a: [0.65, 0.6, 0.55], b: [0.25, 0.22, 0.2], c: [1.0, 1.0, 1.0], d: [0.0, 0.05, 0.1] },
 ];
 
-#[derive(Clone, PartialEq, Debug)]
+/// Saved in scene files: fields missing from an older file take their
+/// default values, and unknown fields are ignored.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Params {
     // ---- formula
     pub formula: Formula,

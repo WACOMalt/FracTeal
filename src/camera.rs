@@ -6,7 +6,7 @@ use glam::{Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
     pub pos: Vec3,
     pub rot: Quat,

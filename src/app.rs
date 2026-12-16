@@ -674,8 +674,12 @@ impl ApplicationHandler for App {
     }
 }
 
-pub fn run(event_loop: EventLoop<()>, data_dir: PathBuf) {
+pub fn run(event_loop: EventLoop<()>, data_dir: PathBuf, scenes_dir: Option<PathBuf>) {
     let mut app = App::new(data_dir);
+    if let Some(dir) = scenes_dir {
+        log::info!("scenes folder {}", dir.display());
+        app.model.set_scene_store(crate::scenes::Store::new(dir));
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
         log::error!("event loop error: {e}");
     }

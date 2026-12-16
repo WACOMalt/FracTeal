@@ -38,6 +38,16 @@ pub struct Model {
     pub stats: Stats,
     pub message: Option<(String, Instant)>,
     pub presets: Vec<Preset>,
+    /// Where "Reset view" goes: the loaded scene's saved view, or the
+    /// formula's default view.
+    pub home_camera: Camera,
+    /// Saved scenes (None in headless renders).
+    pub scenes: Option<crate::scenes::Store>,
+    pub saved: Vec<crate::scenes::Entry>,
+    /// Name field for saving; filled with the loaded scene's name.
+    pub scene_name: String,
+    /// The saved scene whose Delete was pressed once and awaits confirmation.
+    pub confirm_delete: Option<std::path::PathBuf>,
     /// Set by the UI, consumed by the app.
     pub req_screenshot: bool,
     /// Set focus to the surface under the screen centre (handled by the app).
@@ -64,7 +74,12 @@ impl Default for Model {
             tap_to_focus: true,
             stats: Stats::default(),
             message: None,
+            home_camera: presets[0].camera,
             presets,
+            scenes: None,
+            saved: Vec::new(),
+            scene_name: String::new(),
+            confirm_delete: None,
             req_screenshot: false,
             req_focus_center: false,
             hold_move: 0.0,
@@ -73,6 +88,67 @@ impl Default for Model {
 }
 
 impl Model {
+    pub fn set_scene_store(&mut self, store: crate::scenes::Store) {
+        self.saved = store.list();
+        self.scenes = Some(store);
+    }
+
+    /// Saves the current settings and view under `scene_name` (or a new
+    /// "Scene N" name). The view becomes the scene's home view.
+    pub fn save_scene(&mut self) {
+        let Some(store) = &self.scenes else { return };
+        let mut name = self.scene_name.trim().to_string();
+        if name.is_empty() {
+            let mut n = self.saved.len() + 1;
+            while self.saved.iter().any(|e| e.scene.name.eq_ignore_ascii_case(&format!("Scene {n}"))) {
+                n += 1;
+            }
+            name = format!("Scene {n}");
+        }
+        let updating = self.saved.iter().any(|e| e.scene.name.eq_ignore_ascii_case(&name));
+        let scene = crate::scenes::SavedScene {
+            fracteal_scene: crate::scenes::FORMAT_VERSION,
+            name: name.clone(),
+            saved_at: crate::scenes::now_secs(),
+            camera: self.camera,
+            params: self.params.clone(),
+        };
+        match store.save(&scene, &self.saved) {
+            Ok(path) => {
+                log::info!("saved scene to {}", path.display());
+                self.saved = store.list();
+                self.home_camera = self.camera;
+                self.scene_name = name.clone();
+                self.notify(if updating { format!("Updated \u{201c}{name}\u{201d}") } else { format!("Saved \u{201c}{name}\u{201d}") });
+            }
+            Err(e) => self.notify(format!("Could not save: {e}")),
+        }
+    }
+
+    pub fn load_scene(&mut self, i: usize) {
+        let Some(e) = self.saved.get(i) else { return };
+        let s = e.scene.clone();
+        self.params = s.params;
+        self.camera = s.camera;
+        self.home_camera = s.camera;
+        self.scene_name = s.name.clone();
+        self.confirm_delete = None;
+        self.notify(format!("Scene: {}", s.name));
+    }
+
+    pub fn delete_scene(&mut self, i: usize) {
+        let (Some(store), Some(e)) = (&self.scenes, self.saved.get(i)) else { return };
+        let name = e.scene.name.clone();
+        match store.delete(e) {
+            Ok(()) => {
+                self.saved = store.list();
+                self.notify(format!("Deleted \u{201c}{name}\u{201d}"));
+            }
+            Err(err) => self.notify(format!("Could not delete: {err}")),
+        }
+        self.confirm_delete = None;
+    }
+
     pub fn notify(&mut self, msg: impl Into<String>) {
         let m = msg.into();
         log::info!("{m}");
@@ -330,6 +406,63 @@ pub fn draw(ui: &mut egui::Ui, m: &mut Model) {
         });
 }
 
+/// Saved scenes: name field with Save / Update, then one row per scene.
+fn my_scenes(ui: &mut egui::Ui, m: &mut Model) {
+    ui.label(RichText::new("My scenes").strong());
+    ui.horizontal(|ui| {
+        let exists = {
+            let n = m.scene_name.trim();
+            !n.is_empty() && m.saved.iter().any(|e| e.scene.name.eq_ignore_ascii_case(n))
+        };
+        let w = (ui.available_width() - 80.0).max(80.0);
+        let edit = ui.add(egui::TextEdit::singleline(&mut m.scene_name).hint_text("Scene name").desired_width(w));
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let save = ui
+            .button(if exists { "Update" } else { "Save" })
+            .on_hover_text("Saves all settings and this view. Loading the scene, and Reset view, return to this view.");
+        if save.clicked() || enter {
+            m.save_scene();
+        }
+    });
+    if m.saved.is_empty() {
+        ui.label(
+            RichText::new("Saved scenes appear here. Each keeps its settings and view.")
+                .small()
+                .color(Color32::GRAY),
+        );
+        return;
+    }
+    let (mut load, mut delete) = (None, None);
+    for (i, e) in m.saved.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let current = e.scene.name.eq_ignore_ascii_case(m.scene_name.trim());
+            let mut b = egui::Button::new(&e.scene.name).min_size(egui::vec2(140.0, 0.0));
+            if current {
+                b = b.stroke(egui::Stroke::new(1.0, theme::TEAL_LIGHT));
+            }
+            if ui.add(b).clicked() {
+                load = Some(i);
+            }
+            if m.confirm_delete.as_ref() == Some(&e.path) {
+                if ui.button(RichText::new("Delete").color(Color32::from_rgb(255, 120, 110))).clicked() {
+                    delete = Some(i);
+                }
+                if ui.small_button("Keep").clicked() {
+                    m.confirm_delete = None;
+                }
+            } else if ui.small_button("\u{d7}").on_hover_text("Delete this scene").clicked() {
+                m.confirm_delete = Some(e.path.clone());
+            }
+        });
+    }
+    if let Some(i) = load {
+        m.load_scene(i);
+    }
+    if let Some(i) = delete {
+        m.delete_scene(i);
+    }
+}
+
 fn panel(ui: &mut egui::Ui, m: &mut Model) {
     egui::CollapsingHeader::new("Scenes").default_open(true).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -342,10 +475,15 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
             if let Some(i) = chosen {
                 m.params = m.presets[i].params.clone();
                 m.camera = m.presets[i].camera;
+                m.home_camera = m.camera;
                 let name = m.presets[i].name;
                 m.notify(format!("Scene: {name}"));
             }
         });
+        if m.scenes.is_some() {
+            ui.separator();
+            my_scenes(ui, m);
+        }
     });
 
     egui::CollapsingHeader::new("Fractal").default_open(true).show(ui, |ui| {
@@ -359,6 +497,7 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
         if f != p.formula {
             *p = Params::for_formula(f);
             m.camera = default_camera(f);
+            m.home_camera = m.camera;
         }
         let p = &mut m.params;
         sl_i(ui, &mut p.iterations, 1..=60, "iterations");
@@ -504,8 +643,8 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
             if ui.button("Level horizon").clicked() {
                 m.camera.level();
             }
-            if ui.button("Reset view").clicked() {
-                m.camera = default_camera(m.params.formula);
+            if ui.button("Reset view").on_hover_text("Back to this scene's starting view").clicked() {
+                m.camera = m.home_camera;
             }
         });
         let c = m.camera.pos;
@@ -563,4 +702,51 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
     let help = "Left-drag: look / orbit   right-drag: pan   wheel or W/S: move   A/D: strafe   R/F: up/down   \
                 arrows: turn   Q/E: roll (horizon unlocked)   Shift: faster   double-click: focus   P: photo";
     ui.label(RichText::new(help).small().color(Color32::GRAY));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenes::Store;
+    use glam::Vec3;
+
+    #[test]
+    fn save_reset_and_reload_a_scene() {
+        let dir = std::env::temp_dir().join(format!("fracteal-ui-scenes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut m = Model::default();
+        m.set_scene_store(Store::new(dir.clone()));
+        m.params.power = 5.5;
+        m.params.dof_blur = 0.03;
+        m.camera = Camera::look_at(Vec3::new(0.3, -1.1, 0.4), Vec3::ZERO);
+        let view = m.camera;
+        m.scene_name = "  Deep dive ".into();
+        m.save_scene();
+        assert_eq!(m.saved.len(), 1);
+        assert_eq!(m.saved[0].scene.name, "Deep dive");
+        assert_eq!(m.home_camera, view, "the saved view becomes the home view");
+
+        // empty name: automatic "Scene 2"
+        m.scene_name.clear();
+        m.save_scene();
+        assert_eq!(m.saved.len(), 2);
+        assert!(m.saved.iter().any(|e| e.scene.name == "Scene 2"));
+
+        // a fresh session sees both and restores settings + view
+        let mut m2 = Model::default();
+        m2.set_scene_store(Store::new(dir.clone()));
+        let i = m2.saved.iter().position(|e| e.scene.name == "Deep dive").unwrap();
+        m2.camera = Camera::look_at(Vec3::new(3.0, 3.0, 3.0), Vec3::ZERO);
+        m2.load_scene(i);
+        assert_eq!(m2.params.power, 5.5);
+        assert_eq!(m2.params.dof_blur, 0.03);
+        assert_eq!(m2.camera, view);
+        assert_eq!(m2.home_camera, view);
+
+        let i = m2.saved.iter().position(|e| e.scene.name == "Scene 2").unwrap();
+        m2.delete_scene(i);
+        assert_eq!(m2.saved.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

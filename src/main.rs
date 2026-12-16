@@ -81,7 +81,7 @@ fn main() {
         return;
     }
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
-    app::run(event_loop, photo_dir());
+    app::run(event_loop, photo_dir(), scenes_dir());
 }
 
 #[cfg(target_os = "android")]
@@ -111,4 +111,16 @@ fn photo_dir() -> std::path::PathBuf {
         Some(p) => p.join("FracTeal"),
         None => std::env::current_dir().unwrap_or_default(),
     }
+}
+
+/// Saved scenes: `$XDG_DATA_HOME/fracteal/scenes`, else
+/// `~/.local/share/fracteal/scenes`.
+#[cfg(not(target_os = "android"))]
+fn scenes_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(data.join("fracteal").join("scenes"))
 }

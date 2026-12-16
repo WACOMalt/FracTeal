@@ -61,6 +61,11 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
 **App**
 - egui UI drawn by its own small Vulkan painter. It has scenes, all parameters,
   a "Photo" button that saves a PNG, and stats.
+- **My scenes**: save every setting plus the current view under a name. Loading
+  a scene restores both, and **Reset view** returns to the scene's saved view.
+  Scenes are JSON files in `~/.local/share/fracteal/scenes` on Linux (or
+  `$XDG_DATA_HOME/fracteal/scenes`) and in the app's files folder on Android
+  (`Android/data/dev.fracteal.app/files/scenes`, removed with the app).
 - Touch: one finger looks around (Fly mode) or orbits (Orbit mode). Two fingers
   pinch to move forward and back, drag to pan, and twist to roll (when the
   horizon is unlocked). Double-tap sets the focus. The **Fwd** / **Back**
