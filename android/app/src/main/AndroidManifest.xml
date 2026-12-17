@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Vulkan 1.0 is required -->
-    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400000" android:required="true" />
-    <uses-feature android:name="android.hardware.vulkan.level" android:version="0" android:required="true" />
+    <!-- wgpu uses Vulkan when the phone has it, else OpenGL ES 3.0 -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400000" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <application
-        android:label="FracTeal"
+        android:label="${appLabel}"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:hasCode="false"

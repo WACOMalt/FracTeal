@@ -3,7 +3,7 @@ plugins {
 }
 
 // ABIs to build the Rust library for. arm64-v8a covers practically every
-// Vulkan-capable phone; add x86_64 for the emulator: -PrustAbis=arm64-v8a,x86_64
+// phone; add x86_64 for the emulator: -PrustAbis=arm64-v8a,x86_64
 def rustAbis = (project.findProperty('rustAbis') ?: 'arm64-v8a').split(',').collect { it.trim() }
 
 android {
@@ -17,8 +17,14 @@ android {
         targetSdk 35
         // CI passes -PversionCode=<minutes since 2025-01-01> so each build installs over the last.
         versionCode((project.findProperty('versionCode') ?: '1') as int)
-        versionName '0.1.4'
+        versionName '0.2.0'
         ndk { abiFilters(*rustAbis) }
+        manifestPlaceholders = [appLabel: 'FracTeal']
+        // -PsideBySide: a test build that installs next to the normal app.
+        if (project.hasProperty('sideBySide')) {
+            applicationIdSuffix '.preview'
+            manifestPlaceholders = [appLabel: 'FracTeal preview']
+        }
     }
 
     // Release signing key from the environment (set by CI from repository

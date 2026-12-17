@@ -2,12 +2,12 @@
 # Builds dist/FracTeal-x86_64.AppImage.
 #
 # The AppImage holds only the FracTeal binary, which links nothing but glibc.
-# Vulkan (libvulkan.so.1) and the GPU driver come from the system that runs it,
-# so build on the oldest distro you want to support (CI uses Ubuntu 22.04,
+# The graphics stack (Vulkan, or OpenGL through EGL as a fallback), X11 or
+# Wayland and the GPU driver are loaded at run time from the system that runs
+# it, so build on the oldest distro you want to support (CI uses Ubuntu 22.04,
 # glibc 2.35).
 #
-# Needs: Rust, glslc (or the checked-in SPIR-V), and appimagetool on PATH or
-# in $APPIMAGETOOL. Without one, the script downloads it into target/.
+# Needs: Rust, and appimagetool on PATH or in $APPIMAGETOOL. Without one, the script downloads it into target/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,7 +34,7 @@ Exec=fracteal
 Icon=fracteal
 Terminal=false
 Categories=Graphics;Education;Science;
-Keywords=fractal;mandelbulb;mandelbox;vulkan;3d;
+Keywords=fractal;mandelbulb;mandelbox;vulkan;opengl;3d;
 StartupWMClass=fracteal
 EOF
 cp "$APPDIR/usr/share/applications/fracteal.desktop" "$APPDIR/fracteal.desktop"
@@ -44,7 +44,7 @@ cat > "$APPDIR/usr/share/metainfo/fracteal.appdata.xml" <<EOF
 <component type="desktop-application">
   <id>fracteal</id>
   <name>FracTeal</name>
-  <summary>Real-time Vulkan 3D fractal explorer</summary>
+  <summary>Real-time 3D fractal explorer</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <description>
     <p>Fly through Mandelbulb, Mandelbox, Menger, Kleinian and other 3D fractals,

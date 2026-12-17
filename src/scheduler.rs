@@ -10,7 +10,8 @@
 //!   `max_samples`, so a converged image costs no GPU time.
 
 use crate::renderer::{ComputeTiming, Dispatch};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Quality {

@@ -2,13 +2,16 @@
 
 <h1 align="center">FracTeal</h1>
 
-<p align="center"><b>Real-time 3D fractal explorer for Android</b><br>
-Rust · raw Vulkan · Mandelbulber-style rendering</p>
+<p align="center"><b>Real-time 3D fractal explorer for Android, Linux and the web</b><br>
+Rust · wgpu (Vulkan, WebGPU, WebGL2) · Mandelbulber-style rendering</p>
 
 ![FracTeal](docs/banner.jpg)
 
-FracTeal is a real-time 3D fractal explorer for Android, written in Rust on raw Vulkan
-(`ash`). It ray-marches distance-estimated fractals in a compute shader. While you
+FracTeal is a real-time 3D fractal explorer for Android and Linux, written in Rust.
+It has one renderer, built on wgpu, which picks the graphics backend for the
+platform: Vulkan on Android and Linux (OpenGL / OpenGL ES if there is no Vulkan),
+Metal on Apple, DX12 on Windows, and WebGPU or WebGL2 in a browser. It ray-marches
+distance-estimated fractals in a fragment shader. While you
 move, it renders a fast preview. When you stop, it progressively refines the
 image to full resolution with Mandelbulber-style effects.
 
@@ -18,8 +21,8 @@ image to full resolution with Mandelbulber-style effects.
 
 ## Features
 
-**Formulas** (each selected with Vulkan specialisation constants, so the driver
-compiles only the active one):
+**Formulas** (each compiled as its own shader variant, so the GPU runs only the
+code of the active one):
 Mandelbulb (any power, theta/phi phase), Mandelbox (scale, fold limit,
 min/fixed radius, per-iteration rotation), Menger sponge and Sierpinski
 (kaleidoscopic IFS with rotation), quaternion Julia (4D slice), box-bulb hybrid,
@@ -59,7 +62,7 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
   outside down to fine detail without passing through the surface.
 
 **App**
-- egui UI drawn by its own small Vulkan painter. It has scenes, all parameters,
+- egui UI (through eframe and egui-wgpu). It has scenes, all parameters,
   a "Photo" button that saves a PNG, and stats.
 - **My scenes**: save every setting plus the current view under a name. Loading
   a scene restores both, and **Reset view** returns to the scene's saved view.
@@ -106,7 +109,7 @@ debug key so it installs directly. Set up your own signing config before you
 publish it.
 
 The app is a pure `NativeActivity` with no Java code. It needs Android 8.0+
-(API 26) and Vulkan 1.0. Screenshots are saved to
+(API 26) and Vulkan or OpenGL ES 3.0. Screenshots are saved to
 `Android/data/dev.fracteal.app/files/`. Get them with:
 
 ```sh
@@ -120,8 +123,8 @@ adb pull /sdcard/Android/data/dev.fracteal.app/files/
 chmod +x FracTeal-x86_64.AppImage && ./FracTeal-x86_64.AppImage
 ```
 
-The AppImage contains only the FracTeal binary. It needs a Vulkan driver on
-the system (Mesa RADV/ANV, or the NVIDIA driver) and glibc 2.35 or newer for
+The AppImage contains only the FracTeal binary. It needs a Vulkan driver (Mesa
+RADV/ANV, or the NVIDIA driver) or OpenGL through EGL on the system, and glibc 2.35 or newer for
 the CI build. Photos go to `~/Pictures/FracTeal` (or `$FRACTEAL_PHOTO_DIR`).
 Tagged releases include the AppImage next to the APK.
 
@@ -136,34 +139,33 @@ cargo run --release -- --headless --preset 0 --ui --out ui.png   # render with t
 cargo run --release -- --headless --preset 1 --dof 0.04 --focus auto --samples 128 --out dof.png
 ```
 
-Set `MB_VALIDATION=1` to enable the Khronos validation layer, and `MB_NO_VSYNC=1`
-for a mailbox or immediate present mode. Headless rendering works with no GPU
-through Mesa's lavapipe (`VK_ICD_FILENAMES=.../lvp_icd.json`).
+Set `MB_NO_VSYNC=1` to turn off vsync, `WGPU_BACKEND=gl` (or `vulkan`) to choose
+the graphics backend, and `WGPU_VALIDATION=1` for the validation layers. Headless
+rendering works with no GPU through Mesa's lavapipe
+(`VK_ICD_FILENAMES=.../lvp_icd.json`) or llvmpipe (`WGPU_BACKEND=gl`).
 
 ## Code map
 
 | Path | Purpose |
 |---|---|
-| `shaders/fractal.comp` | Formulas, ray marcher, lighting, AO, shadows, reflections, DOF, accumulation |
-| `shaders/present.frag` | Upscaling, tone mapping, colour grading |
-| `shaders/globals.glsl` | Uniform block (mirrors `GpuGlobals` in `src/params.rs`) |
-| `src/renderer.rs` | Vulkan frame: compute pass, present pass, egui, timestamps, offscreen capture |
+| `shaders/fractal.wgsl` | Formulas, ray marcher, lighting, AO, shadows, reflections, DOF, accumulation |
+| `shaders/present.wgsl` | Upscaling, tone mapping, colour grading |
+| `shaders/globals.wgsl` | Uniform block (mirrors `GpuGlobals` in `src/params.rs`), full-screen triangle |
+| `src/renderer.rs` | wgpu passes: fractal pass, present pass, GPU timestamps, readback |
 | `src/scheduler.rs` | Dynamic resolution and band-based progressive refinement |
-| `src/gpu.rs`, `src/swapchain.rs` | Device, memory and swapchain helpers |
-| `src/egui_painter.rs` | egui renderer |
 | `src/fractal_cpu.rs` | CPU distance estimators (camera speed, collision, tap-to-focus) |
-| `src/app.rs` | winit app: lifecycle (Android suspend/resume), input, frame loop |
+| `src/app.rs` | eframe app: input, UI, frame loop (the fractal is an egui paint callback) |
+| `src/headless.rs` | Offscreen rendering to PNG |
 | `src/ui.rs`, `src/presets.rs`, `src/params.rs` | UI, scenes, parameters |
 | `android/` | Gradle project (NativeActivity manifest, icon, cargo-ndk task) |
 
-`build.rs` compiles the shaders with `glslc`, found in `$GLSLC`, the NDK or
-`PATH`. Without `glslc` it uses the checked-in SPIR-V in `shaders/prebuilt/`.
-After you edit a shader, run `scripts/compile-shaders.sh` to update those files.
+The WGSL shaders are compiled at run time by wgpu (naga), one variant per
+formula, the first time that formula is shown. There is no shader build step.
 
 ## Limitations
 
 - Positions are 32-bit floats, so very deep zooms (closer than about 1e-5 to the
   surface) become blocky. Mandelbulber uses doubles for this.
-- The surface uses `preTransform = IDENTITY`. On rotated displays the Android
-  compositor rotates the image, which costs a little extra GPU time.
+- On rotated displays the Android compositor rotates the image, which costs a
+  little extra GPU time.
 - Settings are not saved between sessions.

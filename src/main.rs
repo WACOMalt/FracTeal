@@ -7,7 +7,7 @@
 //!                       [--dof BLUR] [--focus DIST|auto]
 //!   fracteal --list-presets
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 fn main() {
     use fracteal::{app, headless};
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -80,16 +80,15 @@ fn main() {
         }
         return;
     }
-    let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
-    app::run(event_loop, photo_dir(), scenes_dir());
+    app::run(app::native_options(), photo_dir(), scenes_dir());
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 fn main() {}
 
 /// Where the Photo button saves: `$FRACTEAL_PHOTO_DIR`, else
 /// `<XDG pictures dir>/FracTeal`, else the working directory.
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 fn photo_dir() -> std::path::PathBuf {
     use std::path::PathBuf;
     if let Some(d) = std::env::var_os("FRACTEAL_PHOTO_DIR") {
@@ -115,7 +114,7 @@ fn photo_dir() -> std::path::PathBuf {
 
 /// Saved scenes: `$XDG_DATA_HOME/fracteal/scenes`, else
 /// `~/.local/share/fracteal/scenes`.
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 fn scenes_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let data = std::env::var_os("XDG_DATA_HOME")

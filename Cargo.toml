@@ -1,8 +1,8 @@
 [package]
 name = "fracteal"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
-description = "FracTeal: real-time Vulkan 3D fractal explorer (Mandelbulb, Mandelbox, IFS...) for Android and desktop"
+description = "FracTeal: real-time 3D fractal explorer (wgpu: Vulkan, Metal, DX12, WebGPU, WebGL2) (Mandelbulb, Mandelbox, IFS...) for Android and desktop"
 license = "MIT"
 
 [lib]
@@ -14,27 +14,27 @@ name = "fracteal"
 path = "src/main.rs"
 
 [dependencies]
-ash = "0.38"
-ash-window = "0.13"
-raw-window-handle = "0.6"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = { version = "0.38", features = ["bytemuck", "default_fonts"] }
+wgpu = { version = "30", default-features = false }
 glam = { version = "0.34", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 png = "0.18"
+web-time = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["android-native-activity"] }
 winit = { version = "0.30.13", default-features = false, features = ["android-native-activity", "rwh_06"] }
-egui-winit = { version = "0.38", default-features = false, features = ["android-native-activity"] }
 android_logger = "0.15"
 jni = "0.22"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
-winit = "0.30.13"
-egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+[target.'cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
 env_logger = "0.11"
+pollster = "0.4"
 
 [profile.release]
 opt-level = 3

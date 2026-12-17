@@ -1,26 +1,21 @@
-//! Frame rendering: fractal compute pass, present/tonemap pass and egui overlay.
+//! Frame rendering with wgpu: the fractal pass (fragment-shader ray marcher)
+//! and the present / tone-mapping pass. wgpu picks the backend: Vulkan on
+//! Android and Linux, Metal on Apple, DX12 on Windows, WebGPU or WebGL2 in a
+//! browser.
+//!
+//! Images (all the same HDR format, rgba32float where it can be rendered to,
+//! else rgba16float):
+//! * `preview`: interactive frames, drawn at a reduced resolution.
+//! * `accum`: the running average of still samples.
+//! * `scratch`: a still pass reads `accum`, writes the new average for its
+//!   band of rows here, and the band is then copied back into `accum`.
 
-use crate::egui_painter::EguiPainter;
-use crate::gpu::{image_barrier, Buffer, Gpu, Image, Result};
 use crate::params::{Formula, GpuGlobals};
-use crate::swapchain::Swapchain;
-use ash::vk;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
-pub const FRAMES: usize = 2;
-pub const ACCUM_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
-pub const PREVIEW_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
-
-struct Frame {
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    acquire: vk::Semaphore,
-    query_pool: Option<vk::QueryPool>,
-    pending_timing: Option<Dispatch>,
-    staging: Vec<Buffer>,
-}
-
-/// One compute dispatch: rows [row0, row1) of an image `width` pixels wide.
+/// One fractal pass: rows [row0, row1) of an image `width` pixels wide.
 #[derive(Clone, Copy, Debug)]
 pub struct Dispatch {
     pub width: u32,
@@ -35,654 +30,586 @@ pub struct ComputeTiming {
     pub dispatch: Dispatch,
 }
 
-pub struct EguiFrame<'a> {
-    pub prims: &'a [egui::ClippedPrimitive],
-    pub textures: &'a egui::TexturesDelta,
-    pub pixels_per_point: f32,
-}
-
-pub struct FrameRequest<'a> {
+#[derive(Clone, Copy, Debug)]
+pub struct FrameRequest {
     pub globals: GpuGlobals,
     pub formula: Formula,
     pub julia: bool,
     pub dispatch: Option<Dispatch>,
-    pub egui: Option<EguiFrame<'a>>,
 }
 
-pub enum FrameResult {
-    Presented,
-    /// Nothing was rendered (swapchain out of date at acquire); egui texture
-    /// updates were not consumed and the swapchain must be recreated.
-    Skipped,
-    /// Swapchain is out of date / suboptimal and must be recreated.
-    Recreate,
+const GLOBALS_WGSL: &str = include_str!("../shaders/globals.wgsl");
+const FRACTAL_WGSL: &str = include_str!("../shaders/fractal.wgsl");
+const PRESENT_WGSL: &str = include_str!("../shaders/present.wgsl");
+
+/// Device features FracTeal uses when the adapter has them.
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::TIMESTAMP_QUERY
 }
 
-/// Offscreen colour target with a host-readable copy (screenshots, headless).
-pub struct Offscreen {
-    pub image: Image,
-    pub framebuffer: vk::Framebuffer,
-    pub readback: Buffer,
+/// Device limits: what egui-wgpu asks for (WebGL2 downlevel limits on GL).
+pub fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let base = if adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::default()
+    };
+    wgpu::Limits { max_texture_dimension_2d: 8192.min(adapter.limits().max_texture_dimension_2d), ..base }
 }
 
-impl Offscreen {
-    /// Returns tightly packed RGBA8 pixels.
-    pub fn pixels_rgba(&self) -> Vec<u8> {
-        let n = (self.image.width * self.image.height * 4) as usize;
-        let mut px = self.readback.read(n).to_vec();
-        if matches!(self.image.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
+/// The best HDR format the adapter can render to, read in a shader and copy.
+pub fn choose_hdr_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
+    let need = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    for f in [wgpu::TextureFormat::Rgba32Float, wgpu::TextureFormat::Rgba16Float] {
+        if adapter.get_texture_format_features(f).allowed_usages.contains(need) {
+            return f;
+        }
+    }
+    log::warn!("no float render target format, falling back to rgba8");
+    wgpu::TextureFormat::Rgba8Unorm
+}
+
+// ------------------------------------------------------------------ GPU timer
+
+const IDLE: u8 = 0;
+const MAPPED: u8 = 1;
+const FAILED: u8 = 2;
+
+enum SlotState {
+    Idle,
+    /// Recorded into a command buffer that is submitted after `prepare`.
+    Recorded(Dispatch),
+    /// map_async called; `ready` says when the result can be read.
+    Mapping(Dispatch),
+}
+
+struct TimerSlot {
+    query: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    state: SlotState,
+    ready: Arc<AtomicU8>,
+}
+
+struct Timer {
+    slots: Vec<TimerSlot>,
+    period_ns: f32,
+}
+
+impl Timer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Timer {
+        let slots = (0..4)
+            .map(|_| TimerSlot {
+                query: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("fractal timer"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timer resolve"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                readback: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timer readback"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                state: SlotState::Idle,
+                ready: Arc::new(AtomicU8::new(IDLE)),
+            })
+            .collect();
+        Timer { slots, period_ns: queue.get_timestamp_period() }
+    }
+
+    /// Advances slots: maps the ones submitted since the last call and reads
+    /// the finished ones.
+    fn update(&mut self, out: &mut Vec<ComputeTiming>) {
+        for s in &mut self.slots {
+            match s.state {
+                SlotState::Idle => {}
+                SlotState::Recorded(d) => {
+                    s.ready.store(IDLE, Ordering::Release);
+                    let ready = s.ready.clone();
+                    s.readback.map_async(wgpu::MapMode::Read, .., move |r| {
+                        ready.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+                    });
+                    s.state = SlotState::Mapping(d);
+                }
+                SlotState::Mapping(d) => match s.ready.load(Ordering::Acquire) {
+                    MAPPED => {
+                        let ts: Option<[u64; 2]> = s
+                            .readback
+                            .get_mapped_range(..)
+                            .ok()
+                            .map(|view| bytemuck::pod_read_unaligned(&view[..16]));
+                        s.readback.unmap();
+                        if let Some(ts) = ts.filter(|ts| ts[1] > ts[0]) {
+                            let gpu_ms = ((ts[1] - ts[0]) as f64 * self.period_ns as f64 / 1.0e6) as f32;
+                            out.push(ComputeTiming { gpu_ms, dispatch: d });
+                        }
+                        s.state = SlotState::Idle;
+                    }
+                    FAILED => s.state = SlotState::Idle,
+                    _ => {}
+                },
             }
         }
-        px
     }
 
-    pub fn destroy(&self, gpu: &Gpu) {
-        unsafe { gpu.device.destroy_framebuffer(self.framebuffer, None) };
-        gpu.destroy_image(&self.image);
-        gpu.destroy_buffer(&self.readback);
+    fn free_slot(&self) -> Option<usize> {
+        self.slots.iter().position(|s| matches!(s.state, SlotState::Idle))
     }
+}
+
+// ------------------------------------------------------------------ images
+
+struct Images {
+    size: (u32, u32),
+    accum: wgpu::Texture,
+    scratch: wgpu::Texture,
+    #[allow(dead_code)] // kept with its views
+    preview: wgpu::Texture,
+    scratch_view: wgpu::TextureView,
+    preview_view: wgpu::TextureView,
+    fractal_bind: wgpu::BindGroup,
+    present_bind: wgpu::BindGroup,
 }
 
 pub struct Renderer {
-    pub color_format: vk::Format,
-    pub render_pass: vk::RenderPass,
-    pub render_pass_offscreen: vk::RenderPass,
-    set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    comp_shader: vk::ShaderModule,
-    compute_pipelines: HashMap<(Formula, bool), vk::Pipeline>,
-    present_pipeline: vk::Pipeline,
-    desc_pool: vk::DescriptorPool,
-    sets: Vec<vk::DescriptorSet>,
-    ubos: Vec<Buffer>,
-    accum: Option<Image>,
-    preview: Option<Image>,
-    frames: Vec<Frame>,
-    frame_idx: usize,
-    pub egui: EguiPainter,
+    pub target_format: wgpu::TextureFormat,
+    pub hdr_format: wgpu::TextureFormat,
+    pub backend: wgpu::Backend,
+    pub adapter_name: String,
+    globals: wgpu::Buffer,
+    fractal_layout: wgpu::BindGroupLayout,
+    present_layout: wgpu::BindGroupLayout,
+    fractal_pipeline_layout: wgpu::PipelineLayout,
+    fractal_pipelines: HashMap<(Formula, bool), wgpu::RenderPipeline>,
+    present_pipeline: wgpu::RenderPipeline,
+    images: Option<Images>,
+    timer: Option<Timer>,
     timings: Vec<ComputeTiming>,
 }
 
-fn make_render_pass(gpu: &Gpu, format: vk::Format, final_layout: vk::ImageLayout) -> Result<vk::RenderPass> {
-    let att = [vk::AttachmentDescription::default()
-        .format(format)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(final_layout)];
-    let refs = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
-    let sub = [vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&refs)];
-    let deps = [
-        vk::SubpassDependency::default()
-            .src_subpass(vk::SUBPASS_EXTERNAL)
-            .dst_subpass(0)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-        vk::SubpassDependency::default()
-            .src_subpass(0)
-            .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
-    ];
-    let info = vk::RenderPassCreateInfo::default().attachments(&att).subpasses(&sub).dependencies(&deps);
-    Ok(unsafe { gpu.device.create_render_pass(&info, None)? })
+fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<GpuGlobals>() as u64),
+        },
+        count: None,
+    }
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl Renderer {
-    pub fn new(gpu: &Gpu, color_format: vk::Format) -> Result<Renderer> {
-        let d = &gpu.device;
-        // Without VK_KHR_swapchain (headless) PRESENT_SRC_KHR is not a valid layout.
-        let present_layout = if gpu.swapchain_loader.is_some() {
-            vk::ImageLayout::PRESENT_SRC_KHR
-        } else {
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-        };
-        let render_pass = make_render_pass(gpu, color_format, present_layout)?;
-        let render_pass_offscreen = make_render_pass(gpu, color_format, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        unsafe {
-            let stages = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT;
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(1)
-                    .stage_flags(stages),
-            ];
-            let set_layout =
-                d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
-            let sls = [set_layout];
-            let pipeline_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls), None)?;
-
-            let comp_shader = gpu.create_shader(include_bytes!(concat!(env!("OUT_DIR"), "/fractal.comp.spv")))?;
-
-            // present pipeline
-            let vs = gpu.create_shader(include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv")))?;
-            let fs = gpu.create_shader(include_bytes!(concat!(env!("OUT_DIR"), "/present.frag.spv")))?;
-            let st = [
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
-            ];
-            let vi = vk::PipelineVertexInputStateCreateInfo::default();
-            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let rs = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
-            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&st)
-                .vertex_input_state(&vi)
-                .input_assembly_state(&ia)
-                .viewport_state(&vp)
-                .rasterization_state(&rs)
-                .multisample_state(&ms)
-                .color_blend_state(&cb)
-                .dynamic_state(&ds)
-                .layout(pipeline_layout)
-                .render_pass(render_pass)
-                .subpass(0);
-            let present_pipeline = d
-                .create_graphics_pipelines(gpu.pipeline_cache, &[info], None)
-                .map_err(|(_, e)| e)?[0];
-            d.destroy_shader_module(vs, None);
-            d.destroy_shader_module(fs, None);
-
-            let pool_sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FRAMES as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 * FRAMES as u32 },
-            ];
-            let desc_pool = d.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default().max_sets(FRAMES as u32).pool_sizes(&pool_sizes),
-                None,
-            )?;
-            let layouts = vec![set_layout; FRAMES];
-            let sets = d.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&layouts),
-            )?;
-            let mut ubos = Vec::new();
-            for &set in &sets {
-                let ubo = gpu.create_buffer(
-                    std::mem::size_of::<GpuGlobals>() as u64,
-                    vk::BufferUsageFlags::UNIFORM_BUFFER,
-                    true,
-                )?;
-                let bi = [vk::DescriptorBufferInfo { buffer: ubo.buffer, offset: 0, range: vk::WHOLE_SIZE }];
-                let w = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&bi);
-                d.update_descriptor_sets(&[w], &[]);
-                ubos.push(ubo);
-            }
-
-            let mut frames = Vec::new();
-            for _ in 0..FRAMES {
-                let query_pool = if gpu.timestamp_period.is_some() {
-                    Some(d.create_query_pool(
-                        &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
-                        None,
-                    )?)
-                } else {
-                    None
-                };
-                frames.push(Frame {
-                    cmd: gpu.alloc_command_buffer()?,
-                    fence: d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?,
-                    acquire: d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
-                    query_pool,
-                    pending_timing: None,
-                    staging: Vec::new(),
-                });
-            }
-
-            let egui = EguiPainter::new(gpu, render_pass)?;
-            Ok(Renderer {
-                color_format,
-                render_pass,
-                render_pass_offscreen,
-                set_layout,
-                pipeline_layout,
-                comp_shader,
-                compute_pipelines: HashMap::new(),
-                present_pipeline,
-                desc_pool,
-                sets,
-                ubos,
-                accum: None,
-                preview: None,
-                frames,
-                frame_idx: 0,
-                egui,
-                timings: Vec::new(),
-            })
+    /// `target_format`: format of the surface / texture the present pass draws to.
+    pub fn new(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Renderer {
+        let info = adapter.get_info();
+        let hdr_format = choose_hdr_format(adapter);
+        log::info!(
+            "GPU: {} ({:?}), output {target_format:?}, HDR images {hdr_format:?}, timestamps {}",
+            info.name,
+            info.backend,
+            device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        );
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<GpuGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fractal_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fractal"),
+            entries: &[uniform_entry(), texture_entry(1)],
+        });
+        let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present"),
+            entries: &[uniform_entry(), texture_entry(1), texture_entry(2)],
+        });
+        let fractal_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fractal"),
+            bind_group_layouts: &[Some(&fractal_layout)],
+            immediate_size: 0,
+        });
+        let present_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present"),
+            bind_group_layouts: &[Some(&present_layout)],
+            immediate_size: 0,
+        });
+        let srgb = target_format.is_srgb();
+        let src = format!("{GLOBALS_WGSL}\nconst SRGB_TARGET: bool = {srgb};\n{PRESENT_WGSL}");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("present"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let present_pipeline = fullscreen_pipeline(device, "present", &present_pipeline_layout, &module, target_format);
+        let timer = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| Timer::new(device, queue));
+        Renderer {
+            target_format,
+            hdr_format,
+            backend: info.backend,
+            adapter_name: info.name,
+            globals,
+            fractal_layout,
+            present_layout,
+            fractal_pipeline_layout,
+            fractal_pipelines: HashMap::new(),
+            present_pipeline,
+            images: None,
+            timer,
+            timings: Vec::new(),
         }
     }
 
-    fn compute_pipeline(&mut self, gpu: &Gpu, formula: Formula, julia: bool) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.compute_pipelines.get(&(formula, julia)) {
-            return Ok(p);
-        }
-        let t0 = std::time::Instant::now();
-        let data: [u32; 2] = [formula as u32, julia as u32];
-        let entries = [
-            vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
-            vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
-        ];
-        let spec = vk::SpecializationInfo::default().map_entries(&entries).data(bytemuck::cast_slice(&data));
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(self.comp_shader)
-            .name(c"main")
-            .specialization_info(&spec);
-        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.pipeline_layout);
-        let p = unsafe {
-            gpu.device
-                .create_compute_pipelines(gpu.pipeline_cache, &[info], None)
-                .map_err(|(_, e)| e)?[0]
-        };
-        log::info!("compiled compute pipeline {formula:?} julia={julia} in {:?}", t0.elapsed());
-        self.compute_pipelines.insert((formula, julia), p);
-        Ok(p)
+    pub fn timestamps_supported(&self) -> bool {
+        self.timer.is_some()
     }
 
-    /// Size of the accumulation / preview images (None before `ensure_images`).
-    pub fn image_sizes(&self) -> Option<((u32, u32), (u32, u32))> {
-        Some((
-            (self.accum.as_ref()?.width, self.accum.as_ref()?.height),
-            (self.preview.as_ref()?.width, self.preview.as_ref()?.height),
-        ))
-    }
-
-    /// (Re)creates the HDR images if their size changed. Returns true if recreated.
-    pub fn ensure_images(&mut self, gpu: &Gpu, accum: (u32, u32), preview: (u32, u32)) -> Result<bool> {
-        if self.image_sizes() == Some((accum, preview)) {
-            return Ok(false);
-        }
-        gpu.wait_idle();
-        if let Some(i) = self.accum.take() {
-            gpu.destroy_image(&i);
-        }
-        if let Some(i) = self.preview.take() {
-            gpu.destroy_image(&i);
-        }
-        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
-        let a = gpu.create_image(accum.0.max(1), accum.1.max(1), ACCUM_FORMAT, usage)?;
-        let p = gpu.create_image(preview.0.max(1), preview.1.max(1), PREVIEW_FORMAT, usage)?;
-        gpu.one_shot(|cmd| unsafe {
-            let barriers = [a.image, p.image].map(|img| {
-                image_barrier(
-                    img,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::GENERAL,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                )
-            });
-            gpu.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barriers,
-            );
-            let clear = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
-            for img in [a.image, p.image] {
-                gpu.device.cmd_clear_color_image(cmd, img, vk::ImageLayout::GENERAL, &clear, &[crate::gpu::color_range()]);
-            }
-            let mb = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            gpu.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &mb,
-                &[],
-                &[],
-            );
-        })?;
-        for &set in &self.sets {
-            let ia = [vk::DescriptorImageInfo::default().image_view(a.view).image_layout(vk::ImageLayout::GENERAL)];
-            let ip = [vk::DescriptorImageInfo::default().image_view(p.view).image_layout(vk::ImageLayout::GENERAL)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&ia),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&ip),
-            ];
-            unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
-        }
-        log::info!("HDR images: accum {}x{}, preview {}x{}", accum.0, accum.1, preview.0, preview.1);
-        self.accum = Some(a);
-        self.preview = Some(p);
-        Ok(true)
-    }
-
-    /// Compute timings of finished frames since the last call.
+    /// GPU times of finished fractal passes since the last call.
     pub fn take_timings(&mut self) -> Vec<ComputeTiming> {
         std::mem::take(&mut self.timings)
     }
 
-    pub fn timestamps_supported(&self) -> bool {
-        self.frames[0].query_pool.is_some()
+    /// Compiles the pipeline for a formula variant (first use only).
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, formula: Formula, julia: bool) {
+        if self.fractal_pipelines.contains_key(&(formula, julia)) {
+            return;
+        }
+        let t0 = web_time::Instant::now();
+        let src = format!(
+            "{GLOBALS_WGSL}\nconst FORMULA: i32 = {};\nconst JULIA: bool = {julia};\n{FRACTAL_WGSL}",
+            formula as i32
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fractal"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let p = fullscreen_pipeline(device, "fractal", &self.fractal_pipeline_layout, &module, self.hdr_format);
+        log::info!("compiled fractal pipeline {formula:?} julia={julia} in {:?}", t0.elapsed());
+        self.fractal_pipelines.insert((formula, julia), p);
     }
 
-    /// Waits for the current frame slot and recycles its resources.
-    fn begin_frame(&mut self, gpu: &Gpu) -> Result<()> {
-        let d = &gpu.device;
-        let f = &mut self.frames[self.frame_idx];
-        unsafe { d.wait_for_fences(&[f.fence], true, u64::MAX)? };
-        if let (Some(disp), Some(pool)) = (f.pending_timing.take(), f.query_pool) {
-            let mut ts = [0u64; 2];
-            let ok = unsafe { d.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64) };
-            if ok.is_ok() && ts[1] > ts[0] {
-                let period = gpu.timestamp_period.unwrap_or(1.0) as f64;
-                let gpu_ms = ((ts[1] - ts[0]) as f64 * period / 1.0e6) as f32;
-                self.timings.push(ComputeTiming { gpu_ms, dispatch: disp });
-            }
+    /// (Re)creates the HDR images when the output size changes.
+    pub fn ensure_images(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        if self.images.as_ref().map(|i| i.size) == Some(size) {
+            return;
         }
-        for b in f.staging.drain(..) {
-            gpu.destroy_buffer(&b);
-        }
-        self.egui.begin_frame(gpu);
-        Ok(())
-    }
-
-    fn record(
-        &mut self,
-        gpu: &Gpu,
-        req: &FrameRequest,
-        framebuffer: vk::Framebuffer,
-        render_pass: vk::RenderPass,
-        extent: vk::Extent2D,
-        offscreen: Option<&Offscreen>,
-    ) -> Result<vk::CommandBuffer> {
-        let d = &gpu.device;
-        let fi = self.frame_idx;
-        self.ubos[fi].write(0, std::slice::from_ref(&req.globals));
-        let pipeline = match req.dispatch {
-            Some(_) => Some(self.compute_pipeline(gpu, req.formula, req.julia)?),
-            None => None,
+        let make = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
         };
-        let cmd = self.frames[fi].cmd;
-        let set = self.sets[fi];
-        unsafe {
-            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        // new textures start out zeroed (black)
+        let accum = make("accum");
+        let scratch = make("scratch");
+        let preview = make("preview");
+        let accum_view = accum.create_view(&Default::default());
+        let scratch_view = scratch.create_view(&Default::default());
+        let preview_view = preview.create_view(&Default::default());
+        let fractal_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fractal"),
+            layout: &self.fractal_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&accum_view) },
+            ],
+        });
+        let present_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present"),
+            layout: &self.present_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&accum_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&preview_view) },
+            ],
+        });
+        log::info!("HDR images {}x{}", size.0, size.1);
+        self.images =
+            Some(Images { size, accum, scratch, preview, scratch_view, preview_view, fractal_bind, present_bind });
+    }
 
-            if let (Some(disp), Some(pipeline)) = (req.dispatch, pipeline) {
-                let pool = self.frames[fi].query_pool;
-                if let Some(pool) = pool {
-                    d.cmd_reset_query_pool(cmd, pool, 0, 2);
-                }
-                let mb = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &mb,
-                    &[],
-                    &[],
-                );
-                if let Some(pool) = pool {
-                    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
-                }
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout, 0, &[set], &[]);
-                let rows = disp.row1.saturating_sub(disp.row0);
-                d.cmd_dispatch(cmd, disp.width.div_ceil(8), rows.div_ceil(8), 1);
-                if let Some(pool) = pool {
-                    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
-                    self.frames[fi].pending_timing = Some(disp);
-                }
-                let mb = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &mb,
-                    &[],
-                    &[],
-                );
-            }
-
-            if let Some(e) = &req.egui {
-                let mut staging = std::mem::take(&mut self.frames[fi].staging);
-                self.egui.update_textures(gpu, cmd, e.textures, &mut staging)?;
-                self.frames[fi].staging = staging;
-            }
-
-            let clear = [vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } }];
-            let full = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
-            d.cmd_begin_render_pass(
-                cmd,
-                &vk::RenderPassBeginInfo::default()
-                    .render_pass(render_pass)
-                    .framebuffer(framebuffer)
-                    .render_area(full)
-                    .clear_values(&clear),
-                vk::SubpassContents::INLINE,
+    /// Uploads the frame's uniforms and records its fractal pass (if any) into
+    /// `encoder`. Call once per frame, before `paint`.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        req: &FrameRequest,
+    ) {
+        if let Some(t) = &mut self.timer {
+            t.update(&mut self.timings);
+        }
+        let screen = (req.globals.screen[0].max(1) as u32, req.globals.screen[1].max(1) as u32);
+        self.ensure_images(device, screen);
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&req.globals));
+        let Some(d) = req.dispatch else { return };
+        if d.row1 <= d.row0 || d.width == 0 {
+            return;
+        }
+        self.ensure_pipeline(device, req.formula, req.julia);
+        let pipeline = &self.fractal_pipelines[&(req.formula, req.julia)];
+        let img = self.images.as_ref().unwrap();
+        let target = (req.globals.target[0].max(1) as u32, req.globals.target[1].max(1) as u32);
+        // keep inside the images (the screen may have just changed size)
+        let width = d.width.min(img.size.0);
+        let row1 = d.row1.min(img.size.1);
+        if d.row0 >= row1 {
+            return;
+        }
+        let slot = self.timer.as_ref().and_then(|t| t.free_slot());
+        let ts = slot.map(|i| wgpu::RenderPassTimestampWrites {
+            query_set: &self.timer.as_ref().unwrap().slots[i].query,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        });
+        {
+            let view = if d.still { &img.scratch_view } else { &img.preview_view };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fractal"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_viewport(0.0, 0.0, target.0.min(img.size.0) as f32, target.1.min(img.size.1) as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, d.row0, width, row1 - d.row0);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &img.fractal_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if d.still {
+            let origin = wgpu::Origin3d { x: 0, y: d.row0, z: 0 };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &img.scratch,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo { texture: &img.accum, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                wgpu::Extent3d { width, height: row1 - d.row0, depth_or_array_layers: 1 },
             );
-            d.cmd_set_viewport(
-                cmd,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: extent.width as f32,
-                    height: extent.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            d.cmd_set_scissor(cmd, 0, &[full]);
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.present_pipeline);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[set], &[]);
-            d.cmd_draw(cmd, 3, 1, 0, 0);
-            if let Some(e) = &req.egui {
-                self.egui.paint(gpu, cmd, fi, e.prims, e.pixels_per_point, extent)?;
-            }
-            d.cmd_end_render_pass(cmd);
-
-            if let Some(off) = offscreen {
-                let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D { width: off.image.width, height: off.image.height, depth: 1 });
-                d.cmd_copy_image_to_buffer(
-                    cmd,
-                    off.image.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    off.readback.buffer,
-                    &[region],
-                );
-                let bb = [vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(off.readback.buffer)
-                    .size(vk::WHOLE_SIZE)];
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &bb,
-                    &[],
-                );
-            }
-            d.end_command_buffer(cmd)?;
         }
-        if let Some(e) = &req.egui {
-            self.egui.free_textures(e.textures);
-        }
-        Ok(cmd)
-    }
-
-    pub fn render_to_swapchain(&mut self, gpu: &Gpu, sc: &Swapchain, req: &FrameRequest) -> Result<FrameResult> {
-        self.begin_frame(gpu)?;
-        let d = &gpu.device;
-        let loader = gpu.swapchain_loader.as_ref().unwrap();
-        let fi = self.frame_idx;
-        let acquire = self.frames[fi].acquire;
-        // SUBOPTIMAL is ignored: Android reports it on every frame when the display is
-        // rotated and the app does not pre-rotate; real size changes arrive as
-        // window resize events and OUT_OF_DATE.
-        let (index, _suboptimal) =
-            match unsafe { loader.acquire_next_image(sc.swapchain, u64::MAX, acquire, vk::Fence::null()) } {
-                Ok(r) => r,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(FrameResult::Skipped),
-                Err(e) => return Err(e.into()),
-            };
-        let cmd = self.record(gpu, req, sc.framebuffers[index as usize], self.render_pass, sc.extent, None)?;
-        let fence = self.frames[fi].fence;
-        unsafe {
-            d.reset_fences(&[fence])?;
-            let waits = [acquire];
-            let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let cmds = [cmd];
-            let signals = [sc.render_finished[index as usize]];
-            let submit = vk::SubmitInfo::default()
-                .wait_semaphores(&waits)
-                .wait_dst_stage_mask(&stages)
-                .command_buffers(&cmds)
-                .signal_semaphores(&signals);
-            d.queue_submit(gpu.queue, &[submit], fence)?;
-            let scs = [sc.swapchain];
-            let idx = [index];
-            let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&scs).image_indices(&idx);
-            self.frame_idx = (self.frame_idx + 1) % FRAMES;
-            match loader.queue_present(gpu.queue, &present) {
-                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(FrameResult::Presented),
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(FrameResult::Recreate),
-                Err(e) => Err(e.into()),
-            }
+        if let (Some(i), Some(t)) = (slot, &mut self.timer) {
+            let s = &mut t.slots[i];
+            encoder.resolve_query_set(&s.query, 0..2, &s.resolve, 0);
+            encoder.copy_buffer_to_buffer(&s.resolve, 0, &s.readback, 0, 16);
+            s.state = SlotState::Recorded(d);
         }
     }
 
-    /// Renders into an offscreen target and waits for completion; the result
-    /// can be read with `Offscreen::pixels_rgba`.
-    pub fn render_offscreen(&mut self, gpu: &Gpu, off: &Offscreen, req: &FrameRequest) -> Result<()> {
-        self.begin_frame(gpu)?;
-        let extent = vk::Extent2D { width: off.image.width, height: off.image.height };
-        let cmd = self.record(gpu, req, off.framebuffer, self.render_pass_offscreen, extent, Some(off))?;
-        let fi = self.frame_idx;
-        let fence = self.frames[fi].fence;
-        unsafe {
-            gpu.device.reset_fences(&[fence])?;
-            let cmds = [cmd];
-            gpu.device.queue_submit(gpu.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence)?;
-            gpu.device.wait_for_fences(&[fence], true, u64::MAX)?;
-        }
-        self.frame_idx = (self.frame_idx + 1) % FRAMES;
-        Ok(())
+    /// Draws the tone-mapped image over the whole viewport of `pass`.
+    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(img) = &self.images else { return };
+        pass.set_pipeline(&self.present_pipeline);
+        pass.set_bind_group(0, &img.present_bind, &[]);
+        pass.draw(0..3, 0..1);
     }
 
-    pub fn create_offscreen(&self, gpu: &Gpu, width: u32, height: u32) -> Result<Offscreen> {
-        let image = gpu.create_image(
+    /// Records a present pass into `view` (a texture of `target_format`).
+    pub fn present_to(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("present offscreen"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.paint(&mut pass);
+    }
+}
+
+// ------------------------------------------------------------------ readback
+
+/// An offscreen colour target whose pixels are read back asynchronously
+/// (Photo button, headless renders).
+pub struct Readback {
+    pub width: u32,
+    pub height: u32,
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    buffer: wgpu::Buffer,
+    padded_row: u32,
+    state: Arc<AtomicU8>,
+    mapping: bool,
+}
+
+impl Readback {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Readback {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded_row * height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Readback {
             width,
             height,
-            self.color_format,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-        )?;
-        let atts = [image.view];
-        let framebuffer = unsafe {
-            gpu.device.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(self.render_pass_offscreen)
-                    .attachments(&atts)
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )?
-        };
-        let readback = gpu.create_buffer((width * height * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST, true)?;
-        Ok(Offscreen { image, framebuffer, readback })
+            texture,
+            view,
+            format,
+            buffer,
+            padded_row,
+            state: Arc::new(AtomicU8::new(IDLE)),
+            mapping: false,
+        }
     }
 
-    pub fn destroy(&mut self, gpu: &Gpu) {
-        gpu.wait_idle();
-        let d = &gpu.device;
-        self.egui.destroy(gpu);
-        unsafe {
-            for f in self.frames.drain(..) {
-                d.destroy_fence(f.fence, None);
-                d.destroy_semaphore(f.acquire, None);
-                if let Some(p) = f.query_pool {
-                    d.destroy_query_pool(p, None);
+    /// Records the copy of the texture into the readback buffer.
+    pub fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Starts mapping; call after the copy was submitted.
+    pub fn start_map(&mut self) {
+        self.state.store(IDLE, Ordering::Release);
+        let s = self.state.clone();
+        self.buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            s.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+        });
+        self.mapping = true;
+    }
+
+    /// Tightly packed RGBA8 pixels once the map finished (None = not yet).
+    /// Err if mapping failed.
+    pub fn try_pixels(&mut self) -> Option<Result<Vec<u8>, String>> {
+        match self.state.load(Ordering::Acquire) {
+            MAPPED => {}
+            FAILED => return Some(Err("GPU readback failed".into())),
+            _ => return None,
+        }
+        let row = (self.width * 4) as usize;
+        let mut px = Vec::with_capacity(row * self.height as usize);
+        {
+            let view = match self.buffer.get_mapped_range(..) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.mapping = false;
+                    return Some(Err(format!("GPU readback failed: {e:?}")));
                 }
-                for b in f.staging {
-                    gpu.destroy_buffer(&b);
-                }
+            };
+            for y in 0..self.height as usize {
+                let o = y * self.padded_row as usize;
+                px.extend_from_slice(&view[o..o + row]);
             }
-            for (_, p) in self.compute_pipelines.drain() {
-                d.destroy_pipeline(p, None);
+        }
+        self.buffer.unmap();
+        self.mapping = false;
+        self.state.store(IDLE, Ordering::Release);
+        if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+            for p in px.chunks_exact_mut(4) {
+                p.swap(0, 2);
             }
-            d.destroy_pipeline(self.present_pipeline, None);
-            d.destroy_shader_module(self.comp_shader, None);
-            d.destroy_pipeline_layout(self.pipeline_layout, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
-            d.destroy_descriptor_pool(self.desc_pool, None);
-            d.destroy_render_pass(self.render_pass, None);
-            d.destroy_render_pass(self.render_pass_offscreen, None);
         }
-        for b in self.ubos.drain(..) {
-            gpu.destroy_buffer(&b);
-        }
-        if let Some(i) = self.accum.take() {
-            gpu.destroy_image(&i);
-        }
-        if let Some(i) = self.preview.take() {
-            gpu.destroy_image(&i);
-        }
+        Some(Ok(px))
     }
 }

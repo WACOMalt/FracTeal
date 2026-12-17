@@ -1,12 +1,12 @@
 //! Offscreen rendering to PNG without a window (desktop testing, batch renders).
 
 use crate::app::{build_globals, save_png};
-use crate::gpu::{Gpu, Result};
-use crate::renderer::{Dispatch, EguiFrame, FrameRequest, Renderer};
+use crate::renderer::{Dispatch, FrameRequest, Readback, Renderer};
 use crate::scheduler::FramePlan;
 use crate::ui::{self, Model};
-use ash::vk;
 use std::path::PathBuf;
+
+pub type Error = crate::app::Error;
 
 pub struct HeadlessOpts {
     pub preset: usize,
@@ -23,15 +23,47 @@ pub struct HeadlessOpts {
     pub tweak: Option<Box<dyn Fn(&mut Model)>>,
 }
 
-pub fn run(opts: HeadlessOpts) -> Result<()> {
-    let (gpu, _) = Gpu::new(None)?;
-    let mut renderer = Renderer::new(&gpu, vk::Format::R8G8B8A8_UNORM)?;
-    let result = render(&gpu, &mut renderer, &opts);
-    renderer.destroy(&gpu);
-    result
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+pub fn run(opts: HeadlessOpts) -> Result<(), Error> {
+    pollster::block_on(run_async(opts))
 }
 
-fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()> {
+async fn run_async(opts: HeadlessOpts) -> Result<(), Error> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
+        flags: wgpu::InstanceFlags::from_build_config().with_env(),
+        backend_options: wgpu::BackendOptions::from_env_or_default(),
+        memory_budget_thresholds: Default::default(),
+        display: None,
+    });
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance),
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        })
+        .await?;
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("fracteal headless"),
+            required_features: crate::renderer::wanted_features(&adapter),
+            required_limits: crate::renderer::wanted_limits(&adapter),
+            ..Default::default()
+        })
+        .await?;
+    let mut renderer = Renderer::new(&adapter, &device, &queue, FORMAT);
+    render(&device, &queue, &mut renderer, &opts)
+}
+
+fn submit_wait(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder) -> Result<(), Error> {
+    queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
+fn render(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<(), Error> {
     let (w, h) = (opts.width, opts.height);
     let mut model = Model::default();
     let preset = opts.preset.min(model.presets.len() - 1);
@@ -42,11 +74,10 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
         t(&mut model);
     }
     log::info!("rendering preset '{}' at {w}x{h}", model.presets[preset].name);
-    renderer.ensure_images(gpu, (w, h), (w, h))?;
-    let off = renderer.create_offscreen(gpu, w, h)?;
     let formula = model.params.formula;
     let julia = model.params.julia && formula.supports_julia();
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
+    let new_encoder = || device.create_command_encoder(&Default::default());
 
     let mut plan;
     if let Some(s) = opts.interactive_scale {
@@ -61,8 +92,10 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
             seed: 1,
             interactive: true,
         };
-        let req = FrameRequest { globals: build_globals(&model, &plan, (w, h)), formula, julia, dispatch: plan.dispatch, egui: None };
-        renderer.render_offscreen(gpu, &off, &req)?;
+        let req = FrameRequest { globals: build_globals(&model, &plan, (w, h)), formula, julia, dispatch: plan.dispatch };
+        let mut enc = new_encoder();
+        renderer.prepare(device, queue, &mut enc, &req);
+        submit_wait(device, queue, enc)?;
     } else {
         plan = FramePlan {
             dispatch: None,
@@ -84,14 +117,10 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
                 plan.target = [w as i32, h as i32, row0 as i32, row1 as i32];
                 plan.state = [s as i32, 1, h as i32, 1];
                 plan.seed = (s as i32).wrapping_mul(9781).wrapping_add(17);
-                let req = FrameRequest {
-                    globals: build_globals(&model, &plan, (w, h)),
-                    formula,
-                    julia,
-                    dispatch: plan.dispatch,
-                    egui: None,
-                };
-                renderer.render_offscreen(gpu, &off, &req)?;
+                let req = FrameRequest { globals: build_globals(&model, &plan, (w, h)), formula, julia, dispatch: plan.dispatch };
+                let mut enc = new_encoder();
+                renderer.prepare(device, queue, &mut enc, &req);
+                submit_wait(device, queue, enc)?;
                 row0 = row1;
             }
             log::info!("sample {}/{} ({:.1}s)", s + 1, opts.samples, t0.elapsed().as_secs_f32());
@@ -100,17 +129,24 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
     }
 
     // final present pass (optionally with UI)
-    let ctx = egui::Context::default();
-    ui::setup_style(&ctx);
-    let ppp = (h as f32 / 720.0).max(1.0);
-    ctx.set_zoom_factor(ppp);
-    let mut textures = egui::TexturesDelta::default();
-    let mut prims = Vec::new();
+    let mut readback = Readback::new(device, w, h, FORMAT);
+    let mut enc = new_encoder();
+    let req = FrameRequest { globals: build_globals(&model, &plan, (w, h)), formula, julia, dispatch: None };
+    renderer.prepare(device, queue, &mut enc, &req);
+    renderer.present_to(&mut enc, &readback.view);
+
     if opts.ui {
-        model.stats.device = gpu.device_name.clone();
+        let ctx = egui::Context::default();
+        ui::setup_style(&ctx);
+        let ppp = (h as f32 / 720.0).max(1.0);
+        ctx.set_zoom_factor(ppp);
+        model.stats.device = renderer.adapter_name.clone();
+        model.stats.timestamps = renderer.timestamps_supported();
         model.stats.still_size = (w, h);
         model.stats.preview_size = plan.preview_size;
         model.stats.sample = opts.samples;
+        let mut textures = egui::TexturesDelta::default();
+        let mut prims = Vec::new();
         for i in 0..4 {
             // advance time so window fade-in animations finish
             let raw = egui::RawInput {
@@ -123,18 +159,37 @@ fn render(gpu: &Gpu, renderer: &mut Renderer, opts: &HeadlessOpts) -> Result<()>
             textures.append(out.textures_delta);
             prims = ctx.tessellate(out.shapes, out.pixels_per_point);
         }
+        let mut egui_r = eframe::egui_wgpu::Renderer::new(device, FORMAT, Default::default());
+        let sd = eframe::egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: ctx.pixels_per_point() };
+        for (id, deltas) in &textures.set {
+            for delta in deltas {
+                egui_r.update_texture(device, queue, *id, delta);
+            }
+        }
+        let extra = egui_r.update_buffers(device, queue, &mut enc, &prims, &sd);
+        {
+            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &readback.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            egui_r.render(&mut pass.forget_lifetime(), &prims, &sd);
+        }
+        queue.submit(extra);
     }
-    let req = FrameRequest {
-        globals: build_globals(&model, &plan, (w, h)),
-        formula,
-        julia,
-        dispatch: None,
-        egui: opts.ui.then(|| EguiFrame { prims: &prims, textures: &textures, pixels_per_point: ctx.pixels_per_point() }),
-    };
-    renderer.render_offscreen(gpu, &off, &req)?;
-    textures.clear(); // applied
-    let px = off.pixels_rgba();
-    off.destroy(gpu);
+    readback.copy(&mut enc);
+    submit_wait(device, queue, enc)?;
+    readback.start_map();
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let px = readback.try_pixels().ok_or("readback did not finish")??;
     save_png(&opts.out, w, h, &px)?;
     log::info!("wrote {} in {:.1}s", opts.out.display(), t0.elapsed().as_secs_f32());
     Ok(())
