@@ -41,6 +41,7 @@ pub struct FrameRequest {
 const GLOBALS_WGSL: &str = include_str!("../shaders/globals.wgsl");
 const FRACTAL_WGSL: &str = include_str!("../shaders/fractal.wgsl");
 const PRESENT_WGSL: &str = include_str!("../shaders/present.wgsl");
+const BLIT_WGSL: &str = include_str!("../shaders/blit.wgsl");
 
 /// Device features FracTeal uses when the adapter has them.
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -57,12 +58,9 @@ pub fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     wgpu::Limits { max_texture_dimension_2d: 8192.min(adapter.limits().max_texture_dimension_2d), ..base }
 }
 
-/// The best HDR format the adapter can render to, read in a shader and copy.
+/// The best HDR format the adapter can render to and read in a shader.
 pub fn choose_hdr_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
-    let need = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::TEXTURE_BINDING
-        | wgpu::TextureUsages::COPY_SRC
-        | wgpu::TextureUsages::COPY_DST;
+    let need = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
     for f in [wgpu::TextureFormat::Rgba32Float, wgpu::TextureFormat::Rgba16Float] {
         if adapter.get_texture_format_features(f).allowed_usages.contains(need) {
             return f;
@@ -171,14 +169,20 @@ impl Timer {
 
 struct Images {
     size: (u32, u32),
+    // the textures are kept alive with their views
+    #[allow(dead_code)]
     accum: wgpu::Texture,
+    #[allow(dead_code)]
     scratch: wgpu::Texture,
-    #[allow(dead_code)] // kept with its views
+    #[allow(dead_code)]
     preview: wgpu::Texture,
+    accum_view: wgpu::TextureView,
     scratch_view: wgpu::TextureView,
     preview_view: wgpu::TextureView,
     fractal_bind: wgpu::BindGroup,
     present_bind: wgpu::BindGroup,
+    /// blit source: `scratch`
+    blit_bind: wgpu::BindGroup,
 }
 
 pub struct Renderer {
@@ -192,6 +196,8 @@ pub struct Renderer {
     fractal_pipeline_layout: wgpu::PipelineLayout,
     fractal_pipelines: HashMap<(Formula, bool), wgpu::RenderPipeline>,
     present_pipeline: wgpu::RenderPipeline,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
     images: Option<Images>,
     timer: Option<Timer>,
     timings: Vec<ComputeTiming>,
@@ -304,6 +310,20 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
         let present_pipeline = fullscreen_pipeline(device, "present", &present_pipeline_layout, &module, target_format);
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit"),
+            entries: &[texture_entry(0)],
+        });
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit"),
+            bind_group_layouts: &[Some(&blit_layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let blit_pipeline = fullscreen_pipeline(device, "blit", &blit_pipeline_layout, &module, hdr_format);
         let timer = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| Timer::new(device, queue));
         Renderer {
             target_format,
@@ -316,6 +336,8 @@ impl Renderer {
             fractal_pipeline_layout,
             fractal_pipelines: HashMap::new(),
             present_pipeline,
+            blit_layout,
+            blit_pipeline,
             images: None,
             timer,
             timings: Vec::new(),
@@ -364,10 +386,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.hdr_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };
@@ -395,9 +414,24 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&preview_view) },
             ],
         });
+        let blit_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.blit_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scratch_view) }],
+        });
         log::info!("HDR images {}x{}", size.0, size.1);
-        self.images =
-            Some(Images { size, accum, scratch, preview, scratch_view, preview_view, fractal_bind, present_bind });
+        self.images = Some(Images {
+            size,
+            accum,
+            scratch,
+            preview,
+            accum_view,
+            scratch_view,
+            preview_view,
+            fractal_bind,
+            present_bind,
+            blit_bind,
+        });
     }
 
     /// Uploads the frame's uniforms and records its fractal pass (if any) into
@@ -457,17 +491,25 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         if d.still {
-            let origin = wgpu::Origin3d { x: 0, y: d.row0, z: 0 };
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &img.scratch,
-                    mip_level: 0,
-                    origin,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo { texture: &img.accum, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
-                wgpu::Extent3d { width, height: row1 - d.row0, depth_or_array_layers: 1 },
-            );
+            // copy the new band into accum with a draw: GL cannot copy float
+            // textures with copy_texture_to_texture
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("band to accum"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &img.accum_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_scissor_rect(0, d.row0, width, row1 - d.row0);
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &img.blit_bind, &[]);
+            pass.draw(0..3, 0..1);
         }
         if let (Some(i), Some(t)) = (slot, &mut self.timer) {
             let s = &mut t.slots[i];

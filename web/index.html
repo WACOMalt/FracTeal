@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#043136">
+<meta name="description" content="FracTeal: fly through 3D fractals (Mandelbulb, Mandelbox, Menger, Kleinian) in real time in your browser.">
+<title>FracTeal</title>
+<link rel="icon" type="image/png" href="icon-64.png">
+<link rel="apple-touch-icon" href="icon-256.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #021a1d; }
+  /* eframe sizes the canvas to its parent */
+  #fracteal_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; touch-action: none; }
+  #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+             color: #aad6d0; font: 16px/1.5 system-ui, sans-serif; text-align: center; padding: 24px; box-sizing: border-box; }
+  #loading img { width: 96px; height: 96px; margin-bottom: 16px; animation: pulse 1.6s ease-in-out infinite; }
+  #loading .err { color: #ff9a8a; font-family: monospace; font-size: 13px; max-width: 640px; word-break: break-word; }
+  @keyframes pulse { 50% { opacity: 0.5; } }
+</style>
+</head>
+<body>
+<canvas id="fracteal_canvas"></canvas>
+<div id="loading"><img src="icon-256.png" alt=""><p>Loading FracTeal…</p></div>
+<noscript><p style="color:#aad6d0">FracTeal needs JavaScript and WebGPU or WebGL2.</p></noscript>
+<script type="module">
+  import init from "./fracteal.js";
+  init().catch((e) => {
+    console.error(e);
+    const el = document.getElementById("loading");
+    if (el) el.innerHTML = "<p>FracTeal could not start.</p><p class='err'>" + String(e).replace(/</g, "&lt;") + "</p>";
+  });
+</script>
+</body>
+</html>

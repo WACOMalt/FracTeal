@@ -17,7 +17,7 @@ android {
         targetSdk 35
         // CI passes -PversionCode=<minutes since 2025-01-01> so each build installs over the last.
         versionCode((project.findProperty('versionCode') ?: '1') as int)
-        versionName '0.2.0'
+        versionName '0.2.1'
         ndk { abiFilters(*rustAbis) }
         manifestPlaceholders = [appLabel: 'FracTeal']
         // -PsideBySide: a test build that installs next to the normal app.

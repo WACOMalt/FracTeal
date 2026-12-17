@@ -5,7 +5,8 @@ use crate::params::{Formula, Params, AO_MODES, COLOR_MODES, PALETTES, TONEMAPPER
 use crate::presets::{default_camera, presets, Preset};
 use crate::scheduler::Quality;
 use egui::{Align2, Color32, RichText, Slider};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 #[derive(Default, Clone)]
 pub struct Stats {
@@ -203,7 +204,9 @@ pub fn setup_style(ctx: &egui::Context) {
     w.open.bg_fill = SLATE;
     w.open.weak_bg_fill = SLATE;
     w.open.bg_stroke = Stroke::new(1.0, TEAL);
-    ctx.set_visuals(v);
+    // Always dark: never follow a light system / browser theme.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 7.0);
         s.spacing.interact_size = egui::vec2(40.0, 26.0);
@@ -698,7 +701,11 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
     ui.separator();
     #[cfg(target_os = "android")]
     let help = "1 finger: look / orbit   2 fingers: pinch = move, drag = pan, twist = roll   double tap: focus";
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_arch = "wasm32")]
+    let help = "Mouse: left-drag look / orbit, right-drag pan, wheel or W/S move, A/D strafe, R/F up/down, \
+                arrows turn, Q/E roll, Shift faster, double-click focus, P photo\n\
+                Touch: 1 finger look / orbit, 2 fingers pinch = move, drag = pan, twist = roll, double tap focus";
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     let help = "Left-drag: look / orbit   right-drag: pan   wheel or W/S: move   A/D: strafe   R/F: up/down   \
                 arrows: turn   Q/E: roll (horizon unlocked)   Shift: faster   double-click: focus   P: photo";
     ui.label(RichText::new(help).small().color(Color32::GRAY));

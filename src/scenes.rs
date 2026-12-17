@@ -28,7 +28,8 @@ pub struct Entry {
     pub path: PathBuf,
 }
 
-/// The folder holding the scene files.
+/// Where the scene files live: a folder, or on the web the browser's
+/// localStorage (one key per scene, named like the file would be).
 pub struct Store {
     dir: PathBuf,
 }
@@ -45,14 +46,10 @@ impl Store {
     /// All readable scenes, newest first. Files that fail to parse are
     /// skipped with a warning so one bad file cannot hide the rest.
     pub fn list(&self) -> Vec<Entry> {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
-        let mut v: Vec<Entry> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .filter_map(|path| match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| {
-                serde_json::from_str::<SavedScene>(&s).map_err(|e| e.to_string())
-            }) {
+        let mut v: Vec<Entry> = self
+            .raw_list()
+            .into_iter()
+            .filter_map(|(path, s)| match serde_json::from_str::<SavedScene>(&s) {
                 Ok(scene) => Some(Entry { scene, path }),
                 Err(e) => {
                     log::warn!("skipping scene {}: {e}", path.display());
@@ -67,21 +64,17 @@ impl Store {
     /// Saves `scene`, replacing the existing file of a scene with the same
     /// name (case-insensitive) if there is one.
     pub fn save(&self, scene: &SavedScene, existing: &[Entry]) -> std::io::Result<PathBuf> {
-        std::fs::create_dir_all(&self.dir)?;
         let path = match existing.iter().find(|e| e.scene.name.eq_ignore_ascii_case(&scene.name)) {
             Some(e) => e.path.clone(),
             None => self.free_path(&scene.name),
         };
         let json = serde_json::to_string_pretty(scene).map_err(std::io::Error::other)?;
-        // Write then rename, so a crash never leaves a half-written scene.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &path)?;
+        self.raw_write(&path, &json)?;
         Ok(path)
     }
 
     pub fn delete(&self, entry: &Entry) -> std::io::Result<()> {
-        std::fs::remove_file(&entry.path)
+        self.raw_remove(&entry.path)
     }
 
     /// A file name from the scene name that no other file uses.
@@ -89,11 +82,86 @@ impl Store {
         let slug = slug(name);
         let mut path = self.dir.join(format!("{slug}.json"));
         let mut n = 2;
-        while path.exists() {
+        while self.raw_exists(&path) {
             path = self.dir.join(format!("{slug}-{n}.json"));
             n += 1;
         }
         path
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Store {
+    fn raw_list(&self) -> Vec<(PathBuf, String)> {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|path| match std::fs::read_to_string(&path) {
+                Ok(s) => Some((path, s)),
+                Err(e) => {
+                    log::warn!("skipping scene {}: {e}", path.display());
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn raw_write(&self, path: &Path, json: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        // Write then rename, so a crash never leaves a half-written scene.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    fn raw_remove(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn raw_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Store {
+    fn storage() -> std::io::Result<web_sys::Storage> {
+        web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .ok_or_else(|| std::io::Error::other("browser storage is not available"))
+    }
+
+    fn key(path: &Path) -> String {
+        format!("fracteal:{}", path.display())
+    }
+
+    fn raw_list(&self) -> Vec<(PathBuf, String)> {
+        let Ok(st) = Self::storage() else { return Vec::new() };
+        let prefix = Self::key(&self.dir);
+        let n = st.length().unwrap_or(0);
+        (0..n)
+            .filter_map(|i| st.key(i).ok().flatten())
+            .filter(|k| k.starts_with(&prefix) && k.ends_with(".json"))
+            .filter_map(|k| {
+                let v = st.get_item(&k).ok().flatten()?;
+                Some((PathBuf::from(&k["fracteal:".len()..]), v))
+            })
+            .collect()
+    }
+
+    fn raw_write(&self, path: &Path, json: &str) -> std::io::Result<()> {
+        Self::storage()?
+            .set_item(&Self::key(path), json)
+            .map_err(|_| std::io::Error::other("browser storage is full or blocked"))
+    }
+
+    fn raw_remove(&self, path: &Path) -> std::io::Result<()> {
+        Self::storage()?.remove_item(&Self::key(path)).map_err(|_| std::io::Error::other("browser storage error"))
+    }
+
+    fn raw_exists(&self, path: &Path) -> bool {
+        Self::storage().ok().and_then(|st| st.get_item(&Self::key(path)).ok().flatten()).is_some()
     }
 }
 
@@ -112,7 +180,7 @@ pub fn slug(name: &str) -> String {
 }
 
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    web_time::SystemTime::now().duration_since(web_time::SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[cfg(test)]

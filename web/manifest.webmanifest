@@ -1,0 +1,13 @@
+{
+  "name": "FracTeal",
+  "short_name": "FracTeal",
+  "description": "Real-time 3D fractal explorer",
+  "start_url": ".",
+  "display": "fullscreen",
+  "background_color": "#021a1d",
+  "theme_color": "#043136",
+  "icons": [
+    { "src": "icon-256.png", "sizes": "256x256", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

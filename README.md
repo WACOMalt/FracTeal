@@ -7,7 +7,7 @@ Rust · wgpu (Vulkan, WebGPU, WebGL2) · Mandelbulber-style rendering</p>
 
 ![FracTeal](docs/banner.jpg)
 
-FracTeal is a real-time 3D fractal explorer for Android and Linux, written in Rust.
+FracTeal is a real-time 3D fractal explorer for Android, Linux and the web, written in Rust.
 It has one renderer, built on wgpu, which picks the graphics backend for the
 platform: Vulkan on Android and Linux (OpenGL / OpenGL ES if there is no Vulkan),
 Metal on Apple, DX12 on Windows, and WebGPU or WebGL2 in a browser. It ray-marches
@@ -79,9 +79,10 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
 
 ## Install
 
-Every push to `main` builds a signed APK and a Linux AppImage with GitHub
-Actions. Download `fracteal-apk` or `fracteal-appimage` from the latest run in
-the **Actions** tab, or take them from a release. For the APK:
+Every push to `main` builds a signed APK, a Linux AppImage and the web site
+with GitHub Actions. Download `fracteal-apk`, `fracteal-appimage` or
+`fracteal-web` from the latest run in the **Actions** tab, or take them from a
+release. For the APK:
 
 ```sh
 adb install -r fracteal.apk
@@ -128,6 +129,26 @@ RADV/ANV, or the NVIDIA driver) or OpenGL through EGL on the system, and glibc 2
 the CI build. Photos go to `~/Pictures/FracTeal` (or `$FRACTEAL_PHOTO_DIR`).
 Tagged releases include the AppImage next to the APK.
 
+## Web
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # same version as in Cargo.lock
+npm install -g binaryen                                      # optional: wasm-opt shrinks the module
+./scripts/build-web.sh                                       # → dist/web
+python3 -m http.server -d dist/web 8080                      # open http://localhost:8080
+```
+
+`dist/web` is a static site: copy it to any web server. Serve `.wasm` files as
+`application/wasm`, and compress them (gzip or brotli): the module is about
+5.8 MB, or 2.4 MB with gzip. The page uses WebGPU when the browser has it and
+falls back to WebGL2. Add `?backend=webgl` or `?backend=webgpu` to the URL to
+choose one. Saved scenes are kept in the browser's local storage, and Photo
+downloads a PNG.
+
+Controls: drag to look, scroll or W/S to fly, double-click to focus, or the
+usual touch gestures on a phone or tablet.
+
 ## Desktop (development)
 
 ```sh
@@ -150,12 +171,14 @@ rendering works with no GPU through Mesa's lavapipe
 |---|---|
 | `shaders/fractal.wgsl` | Formulas, ray marcher, lighting, AO, shadows, reflections, DOF, accumulation |
 | `shaders/present.wgsl` | Upscaling, tone mapping, colour grading |
+| `shaders/blit.wgsl` | Copies finished bands into the accumulation image |
 | `shaders/globals.wgsl` | Uniform block (mirrors `GpuGlobals` in `src/params.rs`), full-screen triangle |
 | `src/renderer.rs` | wgpu passes: fractal pass, present pass, GPU timestamps, readback |
 | `src/scheduler.rs` | Dynamic resolution and band-based progressive refinement |
 | `src/fractal_cpu.rs` | CPU distance estimators (camera speed, collision, tap-to-focus) |
 | `src/app.rs` | eframe app: input, UI, frame loop (the fractal is an egui paint callback) |
 | `src/headless.rs` | Offscreen rendering to PNG |
+| `src/web.rs`, `web/` | Browser entry point, page and web manifest |
 | `src/ui.rs`, `src/presets.rs`, `src/params.rs` | UI, scenes, parameters |
 | `android/` | Gradle project (NativeActivity manifest, icon, cargo-ndk task) |
 

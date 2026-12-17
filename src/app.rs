@@ -11,6 +11,7 @@ use eframe::egui_wgpu;
 use egui::{Event, Key, PointerButton, TouchPhase};
 use glam::{Vec2, Vec3};
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use web_time::Instant;
 
@@ -44,6 +45,7 @@ pub fn build_globals(m: &Model, plan: &FramePlan, screen: (u32, u32)) -> GpuGlob
 }
 
 /// The 64 px app icon (window managers that show one).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(&include_bytes!("../assets/fracteal-64.png")[..]));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -144,7 +146,13 @@ impl App {
         let mut model = Model::default();
         if let Some(rs) = &cc.wgpu_render_state {
             let r = Renderer::new(&rs.adapter, &rs.device, &rs.queue, rs.target_format);
-            model.stats.device = format!("{} ({:?})", r.adapter_name, r.backend);
+            let api = match r.backend {
+                wgpu::Backend::BrowserWebGpu => "WebGPU".to_string(),
+                wgpu::Backend::Gl if cfg!(target_arch = "wasm32") => "WebGL2".to_string(),
+                b => format!("{b:?}"),
+            };
+            model.stats.device =
+                if r.adapter_name.is_empty() { api } else { format!("{} ({api})", r.adapter_name) };
             model.stats.timestamps = r.timestamps_supported();
             rs.renderer.write().callback_resources.insert(r);
         } else {
@@ -505,6 +513,7 @@ impl eframe::App for App {
         let vp = ctx.viewport_rect();
         let screen = (((vp.width() * ppp).round() as u32).max(1), ((vp.height() * ppp).round() as u32).max(1));
         if screen != self.screen {
+            log::debug!("screen {}x{} px", screen.0, screen.1);
             self.screen = screen;
             self.insets_in = 0;
             self.scheduler.invalidate();
@@ -571,6 +580,20 @@ impl eframe::App for App {
     }
 }
 
+/// wgpu set-up for every platform: our device features and limits.
+pub fn wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
+    let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
+    if let egui_wgpu::WgpuSetup::CreateNew(c) = &mut wgpu_options.wgpu_setup {
+        c.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+            label: Some("fracteal"),
+            required_features: crate::renderer::wanted_features(adapter),
+            required_limits: crate::renderer::wanted_limits(adapter),
+            ..Default::default()
+        });
+    }
+    wgpu_options
+}
+
 /// Native window options shared by desktop and Android.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_options() -> eframe::NativeOptions {
@@ -581,17 +604,9 @@ pub fn native_options() -> eframe::NativeOptions {
     if let Some((rgba, width, height)) = icon_rgba() {
         viewport = viewport.with_icon(egui::IconData { rgba, width, height });
     }
-    let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
+    let mut wgpu_options = wgpu_configuration();
     if std::env::var("MB_NO_VSYNC").is_ok() {
         wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
-    }
-    if let egui_wgpu::WgpuSetup::CreateNew(c) = &mut wgpu_options.wgpu_setup {
-        c.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
-            label: Some("fracteal"),
-            required_features: crate::renderer::wanted_features(adapter),
-            required_limits: crate::renderer::wanted_limits(adapter),
-            ..Default::default()
-        });
     }
     eframe::NativeOptions { viewport, wgpu_options, renderer: eframe::Renderer::Wgpu, ..Default::default() }
 }

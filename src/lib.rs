@@ -17,6 +17,8 @@ pub mod renderer;
 pub mod scenes;
 pub mod scheduler;
 pub mod ui;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 /// Android entry point (NativeActivity, via android-activity).
 #[cfg(target_os = "android")]
