@@ -44,7 +44,10 @@ struct Globals {
     trapEmit: vec4<f32>,    // rgb = orbit-trap emission colour, w = falloff
     trapPoint: vec4<f32>,   // xyz = orbit trap point
     post: vec4<f32>,        // x = exposure, y = contrast, z = saturation, w = vignette
-    post2: vec4<f32>,       // x = dither, y = gamma, zw = unused
+    post2: vec4<f32>,       // x = dither, y = gamma, z = debug T, w = debug mode (headless: 1 = march, 2 = DE at T)
+    camLo: vec4<f32>,       // xyz = camera position - camPos.xyz (deep zoom), w = 1.0 (see df64.wgsl)
+    deep: vec4<f32>,        // deep zoom, see fractal.wgsl: x = smallest hit threshold, y = hand-over factor,
+                            // z = rotation on (0/1), w = whole-number Mandelbulb power or 0
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;

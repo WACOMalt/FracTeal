@@ -4,19 +4,19 @@
 //! to the distance to the surface, collision avoidance and tap-to-focus.
 
 use crate::params::{Formula, Params};
-use glam::{Mat3, Vec3, Vec4};
+use glam::{DMat3, DVec3, DVec4};
 
 pub struct CpuFractal {
     p: Params,
-    rot: Mat3,
+    rot: DMat3,
 }
 
 impl CpuFractal {
     pub fn new(p: &Params) -> Self {
-        CpuFractal { p: p.clone(), rot: p.rotation() }
+        CpuFractal { p: p.clone(), rot: p.rotation().as_dmat3() }
     }
 
-    pub fn de(&self, pos: Vec3) -> f32 {
+    pub fn de(&self, pos: DVec3) -> f64 {
         let d = match self.p.formula {
             Formula::Mandelbulb => self.bulb(pos),
             Formula::Mandelbox => self.mandelbox(pos),
@@ -37,25 +37,25 @@ impl CpuFractal {
         self.p.julia && self.p.formula.supports_julia()
     }
 
-    fn bulb_step(&self, z: &mut Vec3, dr: &mut f32, r: f32, c: Vec3) {
-        let power = self.p.power;
+    fn bulb_step(&self, z: &mut DVec3, dr: &mut f64, r: f64, c: DVec3) {
+        let power = self.p.power as f64;
         let theta = (z.z / r).clamp(-1.0, 1.0).acos();
         let phi = z.y.atan2(z.x);
         let rp1 = r.powf(power - 1.0);
         *dr = rp1 * power * *dr + if self.julia_on() { 0.0 } else { 1.0 };
         let zr = rp1 * r;
-        let theta = theta * power + self.p.phase[0].to_radians();
-        let phi = phi * power + self.p.phase[1].to_radians();
+        let theta = theta * power + (self.p.phase[0] as f64).to_radians();
+        let phi = phi * power + (self.p.phase[1] as f64).to_radians();
         let st = theta.sin();
-        *z = zr * Vec3::new(st * phi.cos(), st * phi.sin(), theta.cos()) + c;
+        *z = zr * DVec3::new(st * phi.cos(), st * phi.sin(), theta.cos()) + c;
     }
 
-    fn box_step(&self, z: &mut Vec3, dr: &mut f32, c: Vec3) {
+    fn box_step(&self, z: &mut DVec3, dr: &mut f64, c: DVec3) {
         let p = &self.p;
-        let fold = p.fold_limit;
-        let min_r2 = p.min_radius * p.min_radius;
-        let fix_r2 = p.fixed_radius * p.fixed_radius;
-        *z = z.clamp(Vec3::splat(-fold), Vec3::splat(fold)) * 2.0 - *z;
+        let fold = p.fold_limit as f64;
+        let min_r2 = (p.min_radius as f64) * (p.min_radius as f64);
+        let fix_r2 = (p.fixed_radius as f64) * (p.fixed_radius as f64);
+        *z = z.clamp(DVec3::splat(-fold), DVec3::splat(fold)) * 2.0 - *z;
         let r2 = z.length_squared();
         if r2 < min_r2 {
             let t = fix_r2 / min_r2;
@@ -67,25 +67,25 @@ impl CpuFractal {
             *dr *= t;
         }
         *z = self.rot * *z;
-        *z = *z * p.box_scale + c;
-        *dr = *dr * p.box_scale.abs() + if self.julia_on() { 0.0 } else { 1.0 };
+        *z = *z * (p.box_scale as f64) + c;
+        *dr = *dr * (p.box_scale as f64).abs() + if self.julia_on() { 0.0 } else { 1.0 };
     }
 
-    fn c_for(&self, pos: Vec3) -> Vec3 {
+    fn c_for(&self, pos: DVec3) -> DVec3 {
         if self.julia_on() {
-            Vec3::from(self.p.julia_c)
+            glam::Vec3::from(self.p.julia_c).as_dvec3()
         } else {
             pos
         }
     }
 
-    fn bulb(&self, pos: Vec3) -> f32 {
+    fn bulb(&self, pos: DVec3) -> f64 {
         let c = self.c_for(pos);
         let mut z = pos;
         let mut dr = 1.0;
         for _ in 0..self.p.iterations {
             let r = z.length().max(1e-12);
-            if r > self.p.bailout {
+            if r > (self.p.bailout as f64) {
                 break;
             }
             self.bulb_step(&mut z, &mut dr, r, c);
@@ -94,11 +94,11 @@ impl CpuFractal {
         0.5 * r.max(1e-12).ln() * r / dr
     }
 
-    fn mandelbox(&self, pos: Vec3) -> f32 {
+    fn mandelbox(&self, pos: DVec3) -> f64 {
         let c = self.c_for(pos);
         let mut z = pos;
         let mut dr = 1.0;
-        let bail2 = self.p.bailout * self.p.bailout;
+        let bail2 = (self.p.bailout as f64) * (self.p.bailout as f64);
         for _ in 0..self.p.iterations {
             self.box_step(&mut z, &mut dr, c);
             if z.length_squared() > bail2 {
@@ -108,9 +108,9 @@ impl CpuFractal {
         z.length() / dr.abs()
     }
 
-    fn menger(&self, pos: Vec3) -> f32 {
-        let scale = self.p.ifs_scale;
-        let off = Vec3::from(self.p.ifs_offset);
+    fn menger(&self, pos: DVec3) -> f64 {
+        let scale = self.p.ifs_scale as f64;
+        let off = glam::Vec3::from(self.p.ifs_offset).as_dvec3();
         let mut z = pos;
         let mut s = 1.0;
         for _ in 0..self.p.iterations {
@@ -131,14 +131,14 @@ impl CpuFractal {
             }
             s *= scale;
         }
-        let d = z.abs() - Vec3::ONE;
-        let b = d.max(Vec3::ZERO).length() + d.x.max(d.y.max(d.z)).min(0.0);
+        let d = z.abs() - DVec3::ONE;
+        let b = d.max(DVec3::ZERO).length() + d.x.max(d.y.max(d.z)).min(0.0);
         b / s
     }
 
-    fn sierpinski(&self, pos: Vec3) -> f32 {
-        let scale = self.p.ifs_scale;
-        let off = Vec3::from(self.p.ifs_offset);
+    fn sierpinski(&self, pos: DVec3) -> f64 {
+        let scale = self.p.ifs_scale as f64;
+        let off = glam::Vec3::from(self.p.ifs_offset).as_dvec3();
         let mut z = pos;
         let mut s = 1.0;
         for _ in 0..self.p.iterations {
@@ -165,18 +165,18 @@ impl CpuFractal {
         (t - off.x) * 0.57735 / s
     }
 
-    fn quat(&self, pos: Vec3) -> f32 {
-        let mut z = Vec4::new(pos.x, pos.y, pos.z, self.p.quat_slice);
-        let c = Vec4::from(self.p.quat_c);
+    fn quat(&self, pos: DVec3) -> f64 {
+        let mut z = DVec4::new(pos.x, pos.y, pos.z, self.p.quat_slice as f64);
+        let c = glam::Vec4::from(self.p.quat_c).as_dvec4();
         let mut md2 = 1.0;
         let mut mz2 = z.length_squared();
-        let bail2 = (self.p.bailout * self.p.bailout).max(4.0);
+        let bail2 = ((self.p.bailout as f64) * (self.p.bailout as f64)).max(4.0);
         for _ in 0..self.p.iterations {
             md2 *= 4.0 * mz2;
-            let v = Vec3::new(z.y, z.z, z.w);
+            let v = DVec3::new(z.y, z.z, z.w);
             let x = z.x * z.x - v.length_squared();
             let v2 = 2.0 * z.x * v;
-            z = Vec4::new(x, v2.x, v2.y, v2.z) + c;
+            z = DVec4::new(x, v2.x, v2.y, v2.z) + c;
             mz2 = z.length_squared();
             if mz2 > bail2 {
                 break;
@@ -185,14 +185,14 @@ impl CpuFractal {
         0.25 * (mz2 / md2).sqrt() * mz2.max(1e-12).ln()
     }
 
-    fn hybrid(&self, pos: Vec3) -> f32 {
+    fn hybrid(&self, pos: DVec3) -> f64 {
         let c = self.c_for(pos);
         let mut z = pos;
-        let mut dr: f32 = 1.0;
+        let mut dr: f64 = 1.0;
         let period = self.p.hybrid_period.max(1) + 1;
         for i in 0..self.p.iterations {
             let r = z.length().max(1e-12);
-            if r > self.p.bailout {
+            if r > (self.p.bailout as f64) {
                 break;
             }
             if i % period == 0 {
@@ -205,9 +205,9 @@ impl CpuFractal {
         0.5 * r.max(1e-12).ln() * r / dr.abs()
     }
 
-    fn kleinian(&self, pos: Vec3) -> f32 {
-        let cs = Vec3::from(self.p.ifs_offset);
-        let size = self.p.ifs_scale;
+    fn kleinian(&self, pos: DVec3) -> f64 {
+        let cs = glam::Vec3::from(self.p.ifs_offset).as_dvec3();
+        let size = self.p.ifs_scale as f64;
         let mut p = pos;
         let mut k = 1.0;
         for _ in 0..self.p.iterations {
@@ -218,21 +218,21 @@ impl CpuFractal {
             k *= f;
             p = self.rot * p;
         }
-        let rxy = Vec3::new(p.x, p.y, 0.0).length();
-        (rxy - self.p.kleinian_thickness).max((rxy * p.z).abs() / p.length().max(1e-12)) / k
+        let rxy = DVec3::new(p.x, p.y, 0.0).length();
+        (rxy - (self.p.kleinian_thickness as f64)).max((rxy * p.z).abs() / p.length().max(1e-12)) / k
     }
 
     /// Marches a ray and returns the hit distance.
-    pub fn raycast(&self, ro: Vec3, rd: Vec3, pixel_angle: f32) -> Option<f32> {
+    pub fn raycast(&self, ro: DVec3, rd: DVec3, pixel_angle: f64) -> Option<f64> {
         let mut t = 0.0;
-        let max_t = self.p.max_dist;
+        let max_t = self.p.max_dist as f64;
         let steps = self.p.max_steps.max(64) * 2;
         for _ in 0..steps {
             let d = self.de(ro + rd * t);
-            if d < (t * pixel_angle).max(1e-7) {
+            if d < (t * pixel_angle).max(crate::deep::magnitude(ro) * crate::deep::LIMIT) {
                 return Some(t);
             }
-            t += d * self.p.step_factor;
+            t += d * (self.p.step_factor as f64);
             if t > max_t {
                 break;
             }
@@ -244,6 +244,7 @@ impl CpuFractal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::DVec3 as Vec3;
 
     #[test]
     fn distances_are_sane() {

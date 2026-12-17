@@ -5,6 +5,12 @@
 //!                       [--out file.png] [--ui] [--interactive SCALE]
 //!                       [--cam x,y,z] [--target x,y,z]
 //!                       [--dof BLUR] [--focus DIST|auto]
+//!                       deep-zoom testing:
+//!                       [--approach DIST]   move to DIST in front of the surface
+//!                       [--deep on|off] [--no-auto-iterations]
+//!                       [--cpu-reference file.png]  f64 CPU render (+ .f64 dump)
+//!                       [--debug-march file.raw]    raw GPU march (f32 x4 per pixel)
+//!                       [--debug-de T]      dump the DE at T along each ray instead
 //!   fracteal --list-presets
 
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
@@ -26,33 +32,86 @@ fn main() {
                 Some((w.parse().ok()?, h.parse().ok()?))
             })
             .unwrap_or((960, 540));
-        let vec3 = |name: &str| -> Option<glam::Vec3> {
-            let v: Vec<f32> = get(name)?.split(',').filter_map(|x| x.parse().ok()).collect();
-            (v.len() == 3).then(|| glam::Vec3::new(v[0], v[1], v[2]))
+        let vec3 = |name: &str| -> Option<glam::DVec3> {
+            let v: Vec<f64> = get(name)?.split(',').filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| glam::DVec3::new(v[0], v[1], v[2]))
         };
         let cam = vec3("--cam");
         let target = vec3("--target");
         // --dof BLUR (fraction of the focus distance), --focus DIST|auto
         let dof: Option<f32> = get("--dof").and_then(|s| s.parse().ok());
         let focus = get("--focus");
-        let tweak: Option<Box<dyn Fn(&mut fracteal::ui::Model)>> = if cam.is_some() || target.is_some() || dof.is_some() || focus.is_some() {
+        let approach: Option<f64> = get("--approach").and_then(|s| s.parse().ok());
+        let tweak: Option<Box<dyn Fn(&mut fracteal::ui::Model)>> = if cam.is_some() || target.is_some() || dof.is_some() || focus.is_some() || approach.is_some() {
             Some(Box::new(move |m| {
                 if cam.is_some() || target.is_some() {
                     let pos = cam.unwrap_or(m.camera.pos);
-                    let tgt = target.unwrap_or(pos + m.camera.forward());
+                    let tgt = target.unwrap_or(pos + m.camera.forward().as_dvec3());
                     m.camera = fracteal::camera::Camera::look_at(pos, tgt);
                 }
                 if let Some(b) = dof {
                     m.params.dof_blur = b;
                 }
+                // --approach DIST: move along the view direction to DIST in
+                // front of the surface (for testing deep zoom)
+                if let Some(dist) = approach {
+                    // iterations as the renderer will use them there: repeat
+                    // until the count settles
+                    let start = m.camera.pos;
+                    let fwd = m.camera.forward().as_dvec3();
+                    let mut extra = 0;
+                    for _ in 0..6 {
+                        let mut p = m.params.clone();
+                        p.iterations += extra;
+                        p.step_factor = p.step_factor.min(0.5);
+                        let cf = fracteal::fractal_cpu::CpuFractal::new(&p);
+                        let thr = dist * 1e-3;
+                        let inside = |t: f64| cf.de(start + fwd * t) < thr;
+                        let (mut lo, mut t) = (0.0f64, 0.0f64);
+                        for _ in 0..1_000_000 {
+                            let d = cf.de(start + fwd * t);
+                            if d < thr {
+                                break;
+                            }
+                            lo = t;
+                            t += d * p.step_factor as f64;
+                            if t > p.max_dist as f64 {
+                                break;
+                            }
+                        }
+                        if t > p.max_dist as f64 {
+                            eprintln!("approach: no surface ahead (+{extra} iterations)");
+                            break;
+                        }
+                        // the march can overshoot into the inside: bisect back
+                        // to the boundary
+                        for _ in 0..200 {
+                            let mid = 0.5 * (lo + t);
+                            if inside(mid) {
+                                t = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        m.camera.pos = start + fwd * (t - dist);
+                        let prev = fracteal::deep::Depth { extra_iterations: extra, ..Default::default() };
+                        let e = fracteal::deep::depth(&m.params, m.camera.pos, start, height, prev, true, true).extra_iterations;
+                        eprintln!("approach: +{extra} iterations: surface at {t:e}, camera at {:?}", m.camera.pos);
+                        m.depth = prev;
+                        if e == extra {
+                            break;
+                        }
+                        extra = e;
+                    }
+                }
                 match focus.as_deref() {
                     Some("auto") => {
                         let cf = fracteal::fractal_cpu::CpuFractal::new(&m.params);
-                        let pix = m.params.fov_deg.to_radians() / 1080.0;
-                        match cf.raycast(m.camera.pos, m.camera.forward(), pix) {
+                        let pix = (m.params.fov_deg as f64).to_radians() / 1080.0;
+                        match cf.raycast(m.camera.pos, m.camera.forward().as_dvec3(), pix) {
                             Some(t) => {
-                                m.params.focus_dist = t;
-                                eprintln!("focus distance {}", fracteal::ui::fmt_num(t as f64));
+                                m.params.focus_dist = t as f32;
+                                eprintln!("focus distance {t:e}");
                             }
                             None => eprintln!("--focus auto: nothing under the centre"),
                         }
@@ -73,6 +132,12 @@ fn main() {
             ui: args.iter().any(|a| a == "--ui"),
             interactive_scale: get("--interactive").and_then(|s| s.parse().ok()),
             tweak,
+            // --deep on|off forces the double-float shader; --no-auto-iterations
+            deep: get("--deep").map(|s| s == "on"),
+            auto_iterations: !args.iter().any(|a| a == "--no-auto-iterations"),
+            cpu_reference: get("--cpu-reference").map(Into::into),
+            debug_march: get("--debug-march").map(Into::into),
+            debug_de: get("--debug-de").and_then(|s| s.parse().ok()),
         };
         if let Err(e) = headless::run(opts) {
             eprintln!("headless render failed: {e}");

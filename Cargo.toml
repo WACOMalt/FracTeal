@@ -1,6 +1,6 @@
 [package]
 name = "fracteal"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "FracTeal: real-time 3D fractal explorer (wgpu: Vulkan, Metal, DX12, WebGPU, WebGL2) (Mandelbulb, Mandelbox, IFS...) for Android and desktop"
 license = "MIT"

@@ -48,6 +48,22 @@ pseudo-Kleinian. Julia mode is available for the Mandelbulb, Mandelbox and hybri
 - ACES / filmic / Reinhard tone mapping, plus exposure, contrast, saturation,
   vignette, gamma and dithering.
 
+**Deep zoom** (about a billion times closer than 32-bit floats allow)
+- The camera position is kept in 64-bit floats. Close to the surface the
+  renderer switches to a shader variant that computes positions in
+  double-float arithmetic (a pair of 32-bit floats, about 48 significant bits)
+  for the first formula iterations, until the remaining detail fits in 32-bit
+  floats. The Mandelbulb uses a formula without trigonometry for whole powers,
+  so the GPU's inexact `sin`/`cos`/`atan` do not limit the precision.
+- Iterations are added as you get closer ("Add iterations when zoomed in"), so
+  finer detail keeps appearing. A scene looks as made at its starting view; a
+  saved scene stores the iterations in use when it was saved.
+- The renderer stops at a precision limit: about 1e-13 of the position's size
+  per pixel, or about 5e-7 when the GPU cannot do double-float. The status bar shows
+  `deep`, the iterations added, and `precision limit`.
+- At start-up a short self-test checks that the GPU's shader compiler keeps the
+  double-float arithmetic exact. If it does not, deep zoom is turned off.
+
 **Real-time strategy**
 - *Moving:* a deterministic preview at a dynamic resolution. GPU timestamp
   queries measure the cost per pixel, and the scale adapts to hold the target
@@ -158,7 +174,17 @@ cargo run --release -- --headless --preset 5 --size 1920x1080 --samples 256 --ou
 cargo run --release -- --headless --preset 0 --cam 0,-0.95,0.95 --target 0,-0.45,0.55 --out closeup.png
 cargo run --release -- --headless --preset 0 --ui --out ui.png   # render with the UI panel
 cargo run --release -- --headless --preset 1 --dof 0.04 --focus auto --samples 128 --out dof.png
+# deep zoom: move to 1e-9 in front of the surface, with an f64 CPU reference image
+cargo run --release -- --headless --preset 0 --approach 1e-9 --cpu-reference ref.png --out deep.png
 ```
+
+Deep-zoom test options: `--approach DIST` moves the camera along the view
+direction to DIST in front of the surface, `--deep on|off` forces the shader
+variant, `--no-auto-iterations` keeps the scene's iteration count,
+`--cpu-reference FILE` also renders the same rays in f64 on the CPU (and writes
+the hit distances to `FILE.f64`), and `--debug-march FILE` writes the GPU's raw
+march results (t, hit, steps, threshold as f32 per pixel). With `--debug-de T`
+both dumps hold the distance estimate at T along each ray instead.
 
 Set `MB_NO_VSYNC=1` to turn off vsync, `WGPU_BACKEND=gl` (or `vulkan`) to choose
 the graphics backend, and `WGPU_VALIDATION=1` for the validation layers. Headless
@@ -175,7 +201,9 @@ rendering works with no GPU through Mesa's lavapipe
 | `shaders/globals.wgsl` | Uniform block (mirrors `GpuGlobals` in `src/params.rs`), full-screen triangle |
 | `src/renderer.rs` | wgpu passes: fractal pass, present pass, GPU timestamps, readback |
 | `src/scheduler.rs` | Dynamic resolution and band-based progressive refinement |
-| `src/fractal_cpu.rs` | CPU distance estimators (camera speed, collision, tap-to-focus) |
+| `shaders/df64.wgsl` | Double-float arithmetic for deep zoom (`df64_test.wgsl` is its self-test) |
+| `src/deep.rs` | Deep zoom: when to use double-float, iterations per zoom, the precision limit |
+| `src/fractal_cpu.rs` | CPU distance estimators in f64 (camera speed, collision, tap-to-focus) |
 | `src/app.rs` | eframe app: input, UI, frame loop (the fractal is an egui paint callback) |
 | `src/headless.rs` | Offscreen rendering to PNG |
 | `src/web.rs`, `web/` | Browser entry point, page and web manifest |
@@ -187,8 +215,11 @@ formula, the first time that formula is shown. There is no shader build step.
 
 ## Limitations
 
-- Positions are 32-bit floats, so very deep zooms (closer than about 1e-5 to the
-  surface) become blocky. Mandelbulber uses doubles for this.
+- Zoom is deep but not infinite: double-float gives about 48 significant bits,
+  so the renderer stops about 1e-13 of the position's size per pixel. Deeper
+  zooms of 3D fractals would need arbitrary precision, too slow for real time.
+- Deep zoom costs speed: the double-float shader is about 1.2 to 2.5 times
+  slower, and iterations added for the zoom cost more.
 - On rotated displays the Android compositor rotates the image, which costs a
   little extra GPU time.
 - Settings are not saved between sessions.

@@ -22,10 +22,12 @@ pub fn build_globals(m: &Model, plan: &FramePlan, screen: (u32, u32)) -> GpuGlob
     let mut g = GpuGlobals::default();
     let p = &m.params;
     p.fill_gpu(&mut g);
+    g.iparams[0] += m.depth.extra_iterations;
+    crate::deep::fill_gpu(p, m.camera.pos, m.depth.deep, &mut g);
     let cam = &m.camera;
     let tan_half = (p.fov_deg.to_radians() * 0.5).tan();
     let aspect = screen.0 as f32 / screen.1.max(1) as f32;
-    g.cam_pos = cam.pos.extend(tan_half).to_array();
+    g.cam_pos = cam.pos.as_vec3().extend(tan_half).to_array();
     g.cam_right = cam.right().extend(aspect).to_array();
     g.cam_up = cam.up().extend(p.dof_blur * p.focus_dist).to_array();
     g.cam_fwd = cam.forward().extend(p.focus_dist).to_array();
@@ -127,7 +129,7 @@ pub struct App {
     /// Double-click detection for the left mouse button (focus, like double tap).
     mouse_taps: crate::camera::TapDetector,
 
-    last_render: Option<(Params, Camera)>,
+    last_render: Option<(Params, Camera, (bool, i32))>,
     last_globals: GpuGlobals,
     last_frame: Instant,
     fps_ema: f32,
@@ -137,6 +139,8 @@ pub struct App {
     screen: (u32, u32),
     photos: PhotoSink,
     pending_photo: Option<Readback>,
+    /// Double-float self-test, until its result is in.
+    df64_test: Option<crate::renderer::Df64Test>,
 }
 
 impl App {
@@ -144,7 +148,9 @@ impl App {
         ui::setup_style(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut model = Model::default();
+        let mut df64_test = None;
         if let Some(rs) = &cc.wgpu_render_state {
+            df64_test = Some(crate::renderer::Df64Test::start(&rs.device, &rs.queue));
             let r = Renderer::new(&rs.adapter, &rs.device, &rs.queue, rs.target_format);
             let api = match r.backend {
                 wgpu::Backend::BrowserWebGpu => "WebGPU".to_string(),
@@ -179,6 +185,7 @@ impl App {
             screen: (1, 1),
             photos,
             pending_photo: None,
+            df64_test,
         }
     }
 
@@ -297,8 +304,9 @@ impl App {
         let g = self.touches.take();
         let m = &mut self.model;
         let cf = CpuFractal::new(&m.params);
-        let de = cf.de(m.camera.pos).abs().max(1e-7);
+        let de = cf.de(m.camera.pos).abs().max(1e-300);
         m.stats.cam_de = de;
+        let de = de as f32;
         let h = screen.1 as f32;
         let ang = m.params.fov_deg.to_radians() / h * m.look_sensitivity;
         let speed = m.move_speed;
@@ -310,7 +318,7 @@ impl App {
                     m.camera.yaw(g.look.x * ang, lock);
                     m.camera.pitch(g.look.y * ang, lock);
                 }
-                CamMode::Orbit => m.camera.orbit(Vec3::ZERO, -g.look.x * ang * 2.5, -g.look.y * ang * 2.5),
+                CamMode::Orbit => m.camera.orbit(glam::DVec3::ZERO, -g.look.x * ang * 2.5, -g.look.y * ang * 2.5),
             }
         }
         let mut step = Vec3::ZERO;
@@ -377,7 +385,33 @@ impl App {
         let len = step.length();
         if len > 0.0 {
             let max = de * 0.7;
-            m.camera.pos += if len > max { step * (max / len) } else { step };
+            let step = if len > max { step * (max / len) } else { step };
+            let new_pos = m.camera.pos + step.as_dvec3();
+            // stop at the precision limit: no closer than double-float resolves
+            let deep_ok = m.deep_available == Some(true);
+            let min_de = crate::deep::magnitude(new_pos) * crate::deep::limit(deep_ok)
+                / crate::deep::pixel_angle(&m.params, screen.1);
+            let new_de = cf.de(new_pos).abs();
+            if new_de >= min_de || new_de >= de as f64 {
+                m.camera.pos = new_pos;
+            }
+        }
+        let was_at_limit = m.depth.at_limit;
+        m.depth = crate::deep::depth(
+            &m.params,
+            m.camera.pos,
+            m.home_camera.pos,
+            screen.1,
+            m.depth,
+            m.auto_iterations,
+            m.deep_available == Some(true),
+        );
+        if m.depth.at_limit && !was_at_limit {
+            m.notify(if m.deep_available == Some(true) {
+                "Precision limit: this is as close as the renderer can resolve"
+            } else {
+                "Precision limit (deep zoom is not available on this GPU)"
+            });
         }
 
         let size = Vec2::new(screen.0 as f32, screen.1 as f32);
@@ -387,9 +421,10 @@ impl App {
         }
         for px in focus_at {
             let rd = m.camera.ray(px, size, m.params.fov_deg);
-            let pix = m.params.fov_deg.to_radians() / size.y;
-            match cf.raycast(m.camera.pos, rd, pix) {
+            let pix = (m.params.fov_deg.to_radians() / size.y) as f64;
+            match cf.raycast(m.camera.pos, rd.as_dvec3(), pix) {
                 Some(t) => {
+                    let t = t as f32;
                     m.params.focus_dist = t;
                     if m.params.dof_blur == 0.0 {
                         m.params.dof_blur = 0.02;
@@ -420,6 +455,31 @@ impl App {
         rs.queue.submit([enc.finish()]);
         rb.start_map();
         self.pending_photo = Some(rb);
+    }
+
+    /// Collects the double-float self-test's result: deep zoom is used
+    /// only when the GPU computes double-float exactly.
+    fn poll_df64_test(&mut self, frame: &eframe::Frame) {
+        let Some(test) = &mut self.df64_test else { return };
+        if let Some(rs) = frame.wgpu_render_state() {
+            let _ = rs.device.poll(wgpu::PollType::Poll);
+        }
+        let Some(res) = test.poll() else { return };
+        self.df64_test = None;
+        let ok = match res {
+            Ok(e) => {
+                log::info!("double-float self-test: largest relative error {e:.1e}");
+                e <= crate::renderer::DF64_MAX_ERROR
+            }
+            Err(e) => {
+                log::warn!("double-float self-test failed: {e}");
+                false
+            }
+        };
+        if !ok {
+            log::warn!("deep zoom disabled: this GPU does not compute double-float exactly");
+        }
+        self.model.deep_available = Some(ok);
     }
 
     fn poll_photo(&mut self, frame: &eframe::Frame) {
@@ -471,6 +531,7 @@ impl App {
             || self.model.hold_move != 0.0
             || self.mouse_drag.map(|d| d.1).unwrap_or(false)
             || self.pending_photo.is_some()
+            || self.df64_test.is_some()
     }
 }
 
@@ -522,6 +583,7 @@ impl eframe::App for App {
         self.update_safe_insets(&ctx);
         self.handle_input(&ctx);
         self.poll_photo(frame);
+        self.poll_df64_test(frame);
 
         // the fractal, underneath every window
         let plan_slot = egui::Rect::from_min_size(egui::Pos2::ZERO, vp.size());
@@ -535,9 +597,10 @@ impl eframe::App for App {
         self.apply_controls(dt);
 
         // ---- change detection
-        let cur = (self.model.params.clone(), self.model.camera);
+        let d = self.model.depth;
+        let cur = (self.model.params.clone(), self.model.camera, (d.deep, d.extra_iterations));
         match &self.last_render {
-            Some((p, c)) if p.same_render(&cur.0) && *c == cur.1 => {}
+            Some((p, c, d)) if p.same_render(&cur.0) && *c == cur.1 && *d == cur.2 => {}
             _ => self.scheduler.invalidate(),
         }
         self.last_render = Some(cur);
@@ -551,6 +614,7 @@ impl eframe::App for App {
             globals,
             formula: p.formula,
             julia: p.julia && p.formula.supports_julia(),
+            deep: self.model.depth.deep,
             dispatch: plan.dispatch,
         };
         ctx.layer_painter(egui::LayerId::background())

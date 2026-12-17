@@ -2,26 +2,27 @@
 //!
 //! World is Z-up (like Mandelbulber). Camera local axes: +X right, +Y forward, +Z up.
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{DVec3, Quat, Vec2, Vec3};
 use std::collections::HashMap;
 use std::time::Duration;
 use web_time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Camera {
-    pub pos: Vec3,
+    /// 64-bit so the camera can move smoothly deep into the fractal.
+    pub pos: DVec3,
     pub rot: Quat,
 }
 
 impl Camera {
-    pub fn look_at(pos: Vec3, target: Vec3) -> Camera {
+    pub fn look_at(pos: DVec3, target: DVec3) -> Camera {
         let mut c = Camera { pos, rot: Quat::IDENTITY };
         c.face(target);
         c
     }
 
-    pub fn face(&mut self, target: Vec3) {
-        let f = (target - self.pos).try_normalize().unwrap_or(Vec3::Y);
+    pub fn face(&mut self, target: DVec3) {
+        let f = (target - self.pos).try_normalize().map_or(Vec3::Y, |d| d.as_vec3());
         let r = f.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
         let u = r.cross(f);
         self.rot = Quat::from_mat3(&glam::Mat3::from_cols(r, f, u)).normalize();
@@ -61,17 +62,17 @@ impl Camera {
 
     /// Removes roll so the horizon is level.
     pub fn level(&mut self) {
-        let t = self.pos + self.forward();
+        let t = self.pos + self.forward().as_dvec3();
         self.face(t);
     }
 
     /// Rotates the camera around `pivot`.
-    pub fn orbit(&mut self, pivot: Vec3, yaw: f32, pitch: f32) {
+    pub fn orbit(&mut self, pivot: DVec3, yaw: f32, pitch: f32) {
         let q_yaw = Quat::from_axis_angle(Vec3::Z, yaw);
         let new_rot = (Quat::from_axis_angle(q_yaw * self.right(), pitch) * q_yaw * self.rot).normalize();
         let f = new_rot * Vec3::Y;
         let q = if f.z.abs() > 0.995 { q_yaw } else { new_rot * self.rot.inverse() };
-        self.pos = pivot + q * (self.pos - pivot);
+        self.pos = pivot + q.as_dquat() * (self.pos - pivot);
         self.rot = (q * self.rot).normalize();
     }
 

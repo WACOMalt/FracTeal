@@ -45,6 +45,8 @@ pub struct GpuGlobals {
     pub trap_point: [f32; 4],
     pub post: [f32; 4],
     pub post2: [f32; 4],
+    pub cam_lo: [f32; 4],
+    pub deep: [f32; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]

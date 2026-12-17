@@ -35,10 +35,13 @@ pub struct FrameRequest {
     pub globals: GpuGlobals,
     pub formula: Formula,
     pub julia: bool,
+    /// double-float (deep zoom) shader variant
+    pub deep: bool,
     pub dispatch: Option<Dispatch>,
 }
 
 const GLOBALS_WGSL: &str = include_str!("../shaders/globals.wgsl");
+const DF64_WGSL: &str = include_str!("../shaders/df64.wgsl");
 const FRACTAL_WGSL: &str = include_str!("../shaders/fractal.wgsl");
 const PRESENT_WGSL: &str = include_str!("../shaders/present.wgsl");
 const BLIT_WGSL: &str = include_str!("../shaders/blit.wgsl");
@@ -194,7 +197,7 @@ pub struct Renderer {
     fractal_layout: wgpu::BindGroupLayout,
     present_layout: wgpu::BindGroupLayout,
     fractal_pipeline_layout: wgpu::PipelineLayout,
-    fractal_pipelines: HashMap<(Formula, bool), wgpu::RenderPipeline>,
+    fractal_pipelines: HashMap<(Formula, bool, bool), wgpu::RenderPipeline>,
     present_pipeline: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
@@ -354,13 +357,13 @@ impl Renderer {
     }
 
     /// Compiles the pipeline for a formula variant (first use only).
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, formula: Formula, julia: bool) {
-        if self.fractal_pipelines.contains_key(&(formula, julia)) {
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, formula: Formula, julia: bool, deep: bool) {
+        if self.fractal_pipelines.contains_key(&(formula, julia, deep)) {
             return;
         }
         let t0 = web_time::Instant::now();
         let src = format!(
-            "{GLOBALS_WGSL}\nconst FORMULA: i32 = {};\nconst JULIA: bool = {julia};\n{FRACTAL_WGSL}",
+            "{GLOBALS_WGSL}\n{DF64_WGSL}\nconst FORMULA: i32 = {};\nconst JULIA: bool = {julia};\nconst DEEP: bool = {deep};\n{FRACTAL_WGSL}",
             formula as i32
         );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -368,8 +371,8 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
         let p = fullscreen_pipeline(device, "fractal", &self.fractal_pipeline_layout, &module, self.hdr_format);
-        log::info!("compiled fractal pipeline {formula:?} julia={julia} in {:?}", t0.elapsed());
-        self.fractal_pipelines.insert((formula, julia), p);
+        log::info!("compiled fractal pipeline {formula:?} julia={julia} deep={deep} in {:?}", t0.elapsed());
+        self.fractal_pipelines.insert((formula, julia, deep), p);
     }
 
     /// (Re)creates the HDR images when the output size changes.
@@ -453,8 +456,8 @@ impl Renderer {
         if d.row1 <= d.row0 || d.width == 0 {
             return;
         }
-        self.ensure_pipeline(device, req.formula, req.julia);
-        let pipeline = &self.fractal_pipelines[&(req.formula, req.julia)];
+        self.ensure_pipeline(device, req.formula, req.julia, req.deep);
+        let pipeline = &self.fractal_pipelines[&(req.formula, req.julia, req.deep)];
         let img = self.images.as_ref().unwrap();
         let target = (req.globals.target[0].max(1) as u32, req.globals.target[1].max(1) as u32);
         // keep inside the images (the screen may have just changed size)
@@ -519,6 +522,28 @@ impl Renderer {
         }
     }
 
+    /// Copies the raw HDR scratch image (the last still band) into `view`, a
+    /// texture of `hdr_format` (for debugging).
+    pub fn copy_scratch(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let Some(img) = &self.images else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("debug copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.blit_pipeline);
+        pass.set_bind_group(0, &img.blit_bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// Draws the tone-mapped image over the whole viewport of `pass`.
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>) {
         let Some(img) = &self.images else { return };
@@ -557,6 +582,8 @@ pub struct Readback {
     pub view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     buffer: wgpu::Buffer,
+    /// bytes per pixel
+    bpp: u32,
     padded_row: u32,
     state: Arc<AtomicU8>,
     mapping: bool,
@@ -575,7 +602,8 @@ impl Readback {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let bpp = format.block_copy_size(None).unwrap_or(4);
+        let padded_row = (width * bpp).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: (padded_row * height) as u64,
@@ -589,6 +617,7 @@ impl Readback {
             view,
             format,
             buffer,
+            bpp,
             padded_row,
             state: Arc::new(AtomicU8::new(IDLE)),
             mapping: false,
@@ -621,7 +650,8 @@ impl Readback {
         self.mapping = true;
     }
 
-    /// Tightly packed RGBA8 pixels once the map finished (None = not yet).
+    /// Tightly packed pixels (RGBA8 for 8-bit formats) once the map finished
+    /// (None = not yet).
     /// Err if mapping failed.
     pub fn try_pixels(&mut self) -> Option<Result<Vec<u8>, String>> {
         match self.state.load(Ordering::Acquire) {
@@ -629,7 +659,7 @@ impl Readback {
             FAILED => return Some(Err("GPU readback failed".into())),
             _ => return None,
         }
-        let row = (self.width * 4) as usize;
+        let row = (self.width * self.bpp) as usize;
         let mut px = Vec::with_capacity(row * self.height as usize);
         {
             let view = match self.buffer.get_mapped_range(..) {
@@ -655,3 +685,160 @@ impl Readback {
         Some(Ok(px))
     }
 }
+
+// ------------------------------------------------------------ df64 self-test
+
+const DF64_TEST_WGSL: &str = include_str!("../shaders/df64_test.wgsl");
+const DF64_TEST_N: usize = 64;
+const DF64_TEST_ROWS: u32 = 6;
+
+/// Checks that this GPU's shader compiler keeps the double-float arithmetic
+/// of the deep-zoom shader exact: some compilers rearrange the error terms,
+/// which would turn deep views into noise. Runs once; the result arrives a
+/// few frames later through `poll`.
+pub struct Df64Test {
+    readback: Readback,
+    inputs: Vec<(f64, f64)>,
+}
+
+impl Df64Test {
+    pub fn start(device: &wgpu::Device, queue: &wgpu::Queue) -> Df64Test {
+        // reproducible inputs with all 48 bits set: a in [1, 2), b in [0.1, 0.9)
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let split = |x: f64| {
+            let hi = x as f32;
+            (hi, (x - hi as f64) as f32)
+        };
+        let mut data = Vec::with_capacity(DF64_TEST_N * 4);
+        let mut inputs = Vec::with_capacity(DF64_TEST_N);
+        for _ in 0..DF64_TEST_N {
+            let (ah, al) = split(1.0 + rnd());
+            let (bh, bl) = split(0.1 + 0.8 * rnd());
+            data.extend_from_slice(&[ah, al, bh, bl]);
+            inputs.push((ah as f64 + al as f64, bh as f64 + bl as f64));
+        }
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("df64 test globals"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&globals, 0, bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0]));
+        let input_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("df64 test inputs"),
+            size: (data.len() * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&input_buf, 0, bytemuck::cast_slice(&data));
+        let uniform = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("df64 test"),
+            entries: &[uniform(0), uniform(1)],
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("df64 test"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: input_buf.as_entire_binding() },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("df64 test"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let src = format!(
+            "struct Globals {{ camLo: vec4<f32> }};\n@group(0) @binding(0) var<uniform> G: Globals;\n{DF64_WGSL}\n{}",
+            DF64_TEST_WGSL.replace("-> @location(0) vec4<f32>", "-> @location(0) vec4<u32>").replace(
+                "return vec4<f32>(r, 0.0, 1.0);",
+                "return vec4<u32>(bitcast<u32>(r.x), bitcast<u32>(r.y), 0u, 1u);"
+            )
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("df64 test"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let format = wgpu::TextureFormat::Rgba32Uint;
+        let pipeline = fullscreen_pipeline(device, "df64 test", &pipeline_layout, &module, format);
+        let mut readback = Readback::new(device, DF64_TEST_N as u32, DF64_TEST_ROWS, format);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("df64 test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &readback.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        readback.copy(&mut enc);
+        queue.submit([enc.finish()]);
+        readback.start_map();
+        Df64Test { readback, inputs }
+    }
+
+    /// The largest relative error of the GPU's double-float results once
+    /// they arrived (about 1e-14 when the arithmetic works, 1e-8 or worse
+    /// when the compiler broke it).
+    pub fn poll(&mut self) -> Option<Result<f64, String>> {
+        let px = match self.readback.try_pixels()? {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let word = |i: usize| f32::from_bits(u32::from_le_bytes(px[i * 4..i * 4 + 4].try_into().unwrap()));
+        let mut worst = 0.0f64;
+        let mut row_worst = [0.0f64; DF64_TEST_ROWS as usize];
+        for row in 0..DF64_TEST_ROWS as usize {
+            for (x, &(a, b)) in self.inputs.iter().enumerate() {
+                let want = match row {
+                    0 => a + b,
+                    1 => a * b,
+                    2 => a / b,
+                    3 => a.sqrt(),
+                    4 => a * b + b,
+                    _ => a * a - b,
+                };
+                let o = (row * DF64_TEST_N + x) * 4;
+                let got = word(o) as f64 + word(o + 1) as f64;
+                let err = ((got - want) / want).abs();
+                let err = if err.is_nan() { 1.0 } else { err };
+                row_worst[row] = row_worst[row].max(err);
+                worst = worst.max(err);
+            }
+        }
+        log::debug!("double-float self-test errors per operation: {:?}", row_worst.map(|e| format!("{e:.1e}")));
+        Some(Ok(worst))
+    }
+}
+
+/// Largest relative error at which deep zoom is used.
+pub const DF64_MAX_ERROR: f64 = 1e-12;

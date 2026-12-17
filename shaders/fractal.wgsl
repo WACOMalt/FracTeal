@@ -1,6 +1,13 @@
 // Distance-estimated ray marcher for 3D fractals (fragment shader, so it runs
 // on WebGL2 too). Prepended at build time (see src/renderer.rs):
-//   globals.wgsl, then `const FORMULA: i32 = N;` and `const JULIA: bool = B;`
+//   globals.wgsl, df64.wgsl, then `const FORMULA: i32 = N;`,
+//   `const JULIA: bool = B;` and `const DEEP: bool = B;`
+//
+// Deep zoom (DEEP = true): positions in this shader are relative to the
+// camera (the camera is at 0), so they stay small and precise in f32. The
+// distance estimators add the double-float camera position (camPos + camLo)
+// and run their first iterations in double-float, until the derivative is
+// large enough that f32 rounding no longer shows; the rest runs in f32.
 //
 // Interactive mode (state.y == 0): one deterministic sample per pixel, written
 // to the low-resolution preview image.
@@ -25,6 +32,8 @@ const F_KLEINIAN: i32 = 6;
 // Random state and the orbit trap filled by the last DE call.
 var<private> seed: u32;
 var<private> trap: vec4<f32>;
+// Deep zoom: the distance accuracy the next DE call needs (the hit threshold).
+var<private> deEps: f32;
 
 // ---------------------------------------------------------------- random
 
@@ -87,8 +96,60 @@ struct ZD {
     dr: f32,
 };
 
+// complex number b^n for a whole n >= 1
+fn cPow(b: vec2<f32>, n: i32) -> vec2<f32> {
+    var r = b;
+    var base = b;
+    var e = n;
+    var first = true;
+    loop {
+        if ((e & 1) != 0) {
+            if (first) {
+                r = base;
+                first = false;
+            } else {
+                r = vec2<f32>(r.x * base.x - r.y * base.y, r.x * base.y + r.y * base.x);
+            }
+        }
+        e = e >> 1u;
+        if (e == 0) {
+            break;
+        }
+        base = vec2<f32>(base.x * base.x - base.y * base.y, 2.0 * base.x * base.y);
+    }
+    return r;
+}
+
+fn cRot(a: vec2<f32>, ang: f32) -> vec2<f32> {
+    if (ang == 0.0) {
+        return a;
+    }
+    let c = cos(ang);
+    let s = sin(ang);
+    return vec2<f32>(a.x * c - a.y * s, a.x * s + a.y * c);
+}
+
+// z^n of the Mandelbulb for a whole power n, without trigonometry (GPU
+// acos / atan2 / sin / cos are too inexact for deep zooms): with
+// rho = |z.xy|, (z.z + i rho)^n = r^n e^(i n theta) and
+// ((x + i y) / rho)^n = e^(i n phi).
+fn bulbPowF(z: vec3<f32>, n: i32) -> vec3<f32> {
+    let rho = length(z.xy);
+    let a = cRot(cPow(vec2<f32>(z.z, rho), n), G.phase.x);
+    var b = vec2<f32>(1.0, 0.0);
+    if (rho > 0.0) {
+        b = cPow(z.xy / rho, n);
+    }
+    b = cRot(b, G.phase.y);
+    return vec3<f32>(a.y * b.x, a.y * b.y, a.x);
+}
+
 fn bulbStep(s: ZD, r: f32, c: vec3<f32>) -> ZD {
     let power = G.fr0.x;
+    if (G.deep.w >= 2.0) {
+        let dr = pow(r, power - 1.0) * power * s.dr + juliaAdd();
+        return ZD(bulbPowF(s.z, i32(G.deep.w)) + c, dr);
+    }
     var theta = acos(clamp(s.z.z / r, -1.0, 1.0));
     var phi = atan2(s.z.y, s.z.x);
     let rp1 = pow(r, power - 1.0);
@@ -133,11 +194,15 @@ fn juliaOr(p: vec3<f32>) -> vec3<f32> {
 }
 
 fn deMandelbulb(p: vec3<f32>) -> f32 {
-    var s = ZD(p, 1.0);
-    let c = juliaOr(p);
     trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return bulbTail(ZD(p, 1.0), juliaOr(p), 0);
+}
+
+// iterations i0.. of the Mandelbulb in f32, then the distance
+fn bulbTail(s0: ZD, c: vec3<f32>, i0: i32) -> f32 {
+    var s = s0;
     let iters = G.iparams.x;
-    for (var i = 0; i < iters; i++) {
+    for (var i = i0; i < iters; i++) {
         let r = max(length(s.z), 1e-12);
         if (r > G.fr0.y) {
             trap.z = f32(i) / f32(iters);
@@ -151,12 +216,15 @@ fn deMandelbulb(p: vec3<f32>) -> f32 {
 }
 
 fn deMandelbox(p: vec3<f32>) -> f32 {
-    var s = ZD(p, 1.0);
-    let c = juliaOr(p);
     trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return boxTail(ZD(p, 1.0), juliaOr(p), 0);
+}
+
+fn boxTail(s0: ZD, c: vec3<f32>, i0: i32) -> f32 {
+    var s = s0;
     let iters = G.iparams.x;
     let bail2 = G.fr0.y * G.fr0.y;
-    for (var i = 0; i < iters; i++) {
+    for (var i = i0; i < iters; i++) {
         s = boxStep(s, c);
         updateTrap(s.z);
         if (dot(s.z, s.z) > bail2) {
@@ -168,13 +236,17 @@ fn deMandelbox(p: vec3<f32>) -> f32 {
 }
 
 fn deMenger(p: vec3<f32>) -> f32 {
-    var z = p;
+    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return mengerTail(p, 1.0, 0);
+}
+
+fn mengerTail(z0: vec3<f32>, s0: f32, i0: i32) -> f32 {
+    var z = z0;
     let scale = G.fr2.x;
     let off = G.ifsOffset.xyz;
-    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
     let iters = G.iparams.x;
-    var s = 1.0;
-    for (var i = 0; i < iters; i++) {
+    var s = s0;
+    for (var i = i0; i < iters; i++) {
         z = abs(z);
         if (z.x < z.y) {
             z = vec3<f32>(z.y, z.x, z.z);
@@ -199,13 +271,17 @@ fn deMenger(p: vec3<f32>) -> f32 {
 }
 
 fn deSierpinski(p: vec3<f32>) -> f32 {
-    var z = p;
+    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return sierpinskiTail(p, 1.0, 0);
+}
+
+fn sierpinskiTail(z0: vec3<f32>, s0: f32, i0: i32) -> f32 {
+    var z = z0;
     let scale = G.fr2.x;
     let off = G.ifsOffset.xyz;
-    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
     let iters = G.iparams.x;
-    var s = 1.0;
-    for (var i = 0; i < iters; i++) {
+    var s = s0;
+    for (var i = i0; i < iters; i++) {
         if (z.x + z.y < 0.0) {
             z = vec3<f32>(-z.y, -z.x, z.z);
         }
@@ -230,14 +306,19 @@ fn qsqr(a: vec4<f32>) -> vec4<f32> {
 }
 
 fn deQuatJulia(p: vec3<f32>) -> f32 {
-    var z = vec4<f32>(p, G.fr2.w);
-    let c = G.quatC;
-    var md2 = 1.0;
-    var mz2 = dot(z, z);
+    let z = vec4<f32>(p, G.fr2.w);
     trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return quatTail(z, 1.0, dot(z, z), 0);
+}
+
+fn quatTail(z0: vec4<f32>, md0: f32, mz0: f32, i0: i32) -> f32 {
+    var z = z0;
+    let c = G.quatC;
+    var md2 = md0;
+    var mz2 = mz0;
     let iters = G.iparams.x;
     let bail2 = max(G.fr0.y * G.fr0.y, 4.0);
-    for (var i = 0; i < iters; i++) {
+    for (var i = i0; i < iters; i++) {
         md2 *= 4.0 * mz2;
         z = qsqr(z) + c;
         mz2 = dot(z, z);
@@ -252,12 +333,19 @@ fn deQuatJulia(p: vec3<f32>) -> f32 {
 
 fn deHybrid(p: vec3<f32>) -> f32 {
     // Mandelbulber-style hybrid: Mandelbox iterations interleaved with Mandelbulb.
-    var s = ZD(p, 1.0);
-    let c = juliaOr(p);
-    let period = max(i32(G.phase.z + 0.5), 1) + 1;
     trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return hybridTail(ZD(p, 1.0), juliaOr(p), 0);
+}
+
+fn hybridPeriod() -> i32 {
+    return max(i32(G.phase.z + 0.5), 1) + 1;
+}
+
+fn hybridTail(s0: ZD, c: vec3<f32>, i0: i32) -> f32 {
+    var s = s0;
+    let period = hybridPeriod();
     let iters = G.iparams.x;
-    for (var i = 0; i < iters; i++) {
+    for (var i = i0; i < iters; i++) {
         let r = max(length(s.z), 1e-12);
         if (r > G.fr0.y) {
             trap.z = f32(i) / f32(iters);
@@ -275,13 +363,17 @@ fn deHybrid(p: vec3<f32>) -> f32 {
 }
 
 fn deKleinian(p0: vec3<f32>) -> f32 {
+    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    return kleinianTail(p0, 1.0, 0);
+}
+
+fn kleinianTail(p0: vec3<f32>, k0: f32, i0: i32) -> f32 {
     var p = p0;
     let csize = G.ifsOffset.xyz;
     let size = G.fr2.x;
-    var k = 1.0;
-    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    var k = k0;
     let iters = G.iparams.x;
-    for (var i = 0; i < iters; i++) {
+    for (var i = i0; i < iters; i++) {
         p = 2.0 * clamp(p, -csize, csize) - p;
         let r2 = dot(p, p);
         let f = max(size / r2, 1.0);
@@ -295,6 +387,9 @@ fn deKleinian(p0: vec3<f32>) -> f32 {
 }
 
 fn DE(p: vec3<f32>) -> f32 {
+    if (DEEP) {
+        return deDeep(p);
+    }
     if (FORMULA == F_MANDELBULB) {
         return deMandelbulb(p);
     }
@@ -316,6 +411,383 @@ fn DE(p: vec3<f32>) -> f32 {
     return deKleinian(p);
 }
 
+// ---------------------------------------------------------------- deep zoom
+// Double-float versions of the first iterations (see the top of this file).
+// G.deep: x = smallest hit threshold, y = hand-over factor (f32 rounding
+// error relative to |z|, with a safety margin), z = 1 when the per-iteration
+// rotation is not the identity, w = Mandelbulb power if it is a whole number
+// (else 0: the Mandelbulb steps then stay in f32).
+
+// True when f32 rounding of z (size r) is small enough at this derivative.
+fn fineEnough(r: f32, dr: f32) -> bool {
+    return r * G.deep.y < abs(dr) * deEps;
+}
+
+// camera position + q, in double-float
+fn camD3(q: vec3<f32>) -> D3 {
+    return d3AddF(D3(G.camPos.xyz, G.camLo.xyz), q);
+}
+
+fn rotD(z: D3) -> D3 {
+    if (G.deep.z == 0.0) {
+        return z;
+    }
+    return d3(d3DotF(z, G.rot0.xyz), d3DotF(z, G.rot1.xyz), d3DotF(z, G.rot2.xyz));
+}
+
+// off * (scale - 1) for the IFS formulas, exact in df64 (in f32 it is
+// rounded, and the same error is added on every iteration)
+fn ifsShift() -> D3 {
+    let sm1 = twoSum(G.fr2.x, -1.0);
+    return d3MulF(D3(vec3<f32>(sm1.x), vec3<f32>(sm1.y)), G.ifsOffset.xyz);
+}
+
+fn addC(z: D3, cd: D3) -> D3 {
+    if (JULIA) {
+        return d3AddF(z, G.juliaC.xyz);
+    }
+    return d3Add(z, cd);
+}
+
+fn d3Greater(a: D3, b: vec3<f32>) -> vec3<bool> {
+    return (a.h > b) | ((a.h == b) & (a.l > vec3<f32>(0.0)));
+}
+
+fn d3Less(a: D3, b: vec3<f32>) -> vec3<bool> {
+    return (a.h < b) | ((a.h == b) & (a.l < vec3<f32>(0.0)));
+}
+
+// 2 * clamp(z, -lim, lim) - z
+fn d3Fold(z: D3, lim: vec3<f32>) -> D3 {
+    let up = d3Greater(z, lim);
+    let dn = d3Less(z, -lim);
+    let m = select(vec3<f32>(0.0), 2.0 * lim, up) - select(vec3<f32>(0.0), 2.0 * lim, dn);
+    let f = d3AddF(d3Neg(z), m);
+    let sel = up | dn;
+    return D3(select(z.h, f.h, sel), select(z.l, f.l, sel));
+}
+
+struct CD {
+    re: vec2<f32>,
+    im: vec2<f32>,
+};
+
+fn cdMul(a: CD, b: CD) -> CD {
+    return CD(dfSub(dfMul(a.re, b.re), dfMul(a.im, b.im)), dfAdd(dfMul(a.re, b.im), dfMul(a.im, b.re)));
+}
+
+fn cdSqr(a: CD) -> CD {
+    return CD(dfSub(dfSqr(a.re), dfSqr(a.im)), dfMulF(dfMul(a.re, a.im), 2.0));
+}
+
+fn cdPow(b: CD, n: i32) -> CD {
+    var r = b;
+    var base = b;
+    var e = n;
+    var first = true;
+    loop {
+        if ((e & 1) != 0) {
+            if (first) {
+                r = base;
+                first = false;
+            } else {
+                r = cdMul(r, base);
+            }
+        }
+        e = e >> 1u;
+        if (e == 0) {
+            break;
+        }
+        base = cdSqr(base);
+    }
+    return r;
+}
+
+fn cdRot(a: CD, ang: f32) -> CD {
+    if (ang == 0.0) {
+        return a;
+    }
+    let c = cos(ang);
+    let s = sin(ang);
+    return CD(dfSub(dfMulF(a.re, c), dfMulF(a.im, s)), dfAdd(dfMulF(a.re, s), dfMulF(a.im, c)));
+}
+
+// z^n of the Mandelbulb without trigonometry: with rho = |z.xy|,
+// (z.z + i rho)^n = r^n e^(i n theta) and ((x + i y) / rho)^n = e^(i n phi).
+fn bulbPowD(z: D3, n: i32) -> D3 {
+    let x = d3X(z);
+    let y = d3Y(z);
+    let rho = dfSqrt(dfAdd(dfSqr(x), dfSqr(y)));
+    let a = cdRot(cdPow(CD(d3Z(z), rho), n), G.phase.x);
+    var b = CD(df(1.0), df(0.0));
+    if (rho.x > 0.0) {
+        let inv = dfDiv(df(1.0), rho);
+        b = cdPow(CD(dfMul(x, inv), dfMul(y, inv)), n);
+    }
+    b = cdRot(b, G.phase.y);
+    return d3(dfMul(a.im, b.re), dfMul(a.im, b.im), a.re);
+}
+
+struct ZDD {
+    z: D3,
+    dr: f32,
+};
+
+fn bulbStepD(s: ZDD, r: f32, cd: D3, n: i32) -> ZDD {
+    let dr = pow(r, G.fr0.x - 1.0) * G.fr0.x * s.dr + juliaAdd();
+    return ZDD(addC(bulbPowD(s.z, n), cd), dr);
+}
+
+fn boxStepD(s: ZDD, cd: D3) -> ZDD {
+    let minR2 = G.fr1.z;
+    let fixR2 = G.fr1.w;
+    let scale = G.fr1.x;
+    var z = d3Fold(s.z, vec3<f32>(G.fr1.y));
+    var dr = s.dr;
+    let r2 = d3Dot(z, z);
+    if (r2.x < minR2) {
+        let t = fixR2 / minR2;
+        z = d3MulF(z, vec3<f32>(t));
+        dr *= t;
+    } else if (r2.x < fixR2) {
+        let t = dfDiv(df(fixR2), r2);
+        z = d3Scale(z, t);
+        dr *= t.x;
+    }
+    z = rotD(z);
+    z = addC(d3MulF(z, vec3<f32>(scale)), cd);
+    dr = dr * abs(scale) + juliaAdd();
+    return ZDD(z, dr);
+}
+
+fn deBulbDeep(q: vec3<f32>) -> f32 {
+    var s = ZDD(camD3(q), 1.0);
+    let cd = s.z;
+    let c = juliaOr(d3F(cd));
+    let cr = length(c);
+    let n = i32(G.deep.w);
+    let iters = G.iparams.x;
+    var i = 0;
+    loop {
+        if (i >= iters || n < 2) {
+            break;
+        }
+        let r = max(length(s.z.h), 1e-12);
+        if (r > G.fr0.y || fineEnough(max(r, cr), s.dr)) {
+            break;
+        }
+        s = bulbStepD(s, r, cd, n);
+        updateTrap(s.z.h);
+        i++;
+    }
+    return bulbTail(ZD(d3F(s.z), s.dr), c, i);
+}
+
+fn deBoxDeep(q: vec3<f32>) -> f32 {
+    var s = ZDD(camD3(q), 1.0);
+    let cd = s.z;
+    let c = juliaOr(d3F(cd));
+    let cr = length(c);
+    let iters = G.iparams.x;
+    let bail2 = G.fr0.y * G.fr0.y;
+    var i = 0;
+    loop {
+        if (i >= iters || fineEnough(max(length(s.z.h), cr), s.dr)) {
+            break;
+        }
+        s = boxStepD(s, cd);
+        updateTrap(s.z.h);
+        if (dot(s.z.h, s.z.h) > bail2) {
+            trap.z = f32(i) / f32(iters);
+            return length(s.z.h) / abs(s.dr);
+        }
+        i++;
+    }
+    return boxTail(ZD(d3F(s.z), s.dr), c, i);
+}
+
+fn deHybridDeep(q: vec3<f32>) -> f32 {
+    var s = ZDD(camD3(q), 1.0);
+    let cd = s.z;
+    let c = juliaOr(d3F(cd));
+    let cr = length(c);
+    let n = i32(G.deep.w);
+    let period = hybridPeriod();
+    let iters = G.iparams.x;
+    var i = 0;
+    loop {
+        if (i >= iters) {
+            break;
+        }
+        let r = max(length(s.z.h), 1e-12);
+        if (r > G.fr0.y || fineEnough(max(r, cr), s.dr)) {
+            break;
+        }
+        if (i % period == 0) {
+            s = boxStepD(s, cd);
+        } else {
+            if (n < 2) {
+                break;
+            }
+            s = bulbStepD(s, r, cd, n);
+        }
+        updateTrap(s.z.h);
+        i++;
+    }
+    return hybridTail(ZD(d3F(s.z), s.dr), c, i);
+}
+
+fn deMengerDeep(q: vec3<f32>) -> f32 {
+    var z = camD3(q);
+    let scale = G.fr2.x;
+    let shift = ifsShift();
+    let iters = G.iparams.x;
+    var s = 1.0;
+    var i = 0;
+    loop {
+        if (i >= iters || fineEnough(length(z.h), s)) {
+            break;
+        }
+        let neg = d3Less(z, vec3<f32>(0.0));
+        z = D3(select(z.h, -z.h, neg), select(z.l, -z.l, neg));
+        if (dfLess(d3X(z), d3Y(z))) {
+            z = D3(z.h.yxz, z.l.yxz);
+        }
+        if (dfLess(d3X(z), d3Z(z))) {
+            z = D3(z.h.zyx, z.l.zyx);
+        }
+        if (dfLess(d3Y(z), d3Z(z))) {
+            z = D3(z.h.xzy, z.l.xzy);
+        }
+        z = rotD(z);
+        z = d3Sub(d3MulF(z, vec3<f32>(scale)), shift);
+        if (dfLess(d3Z(z), -0.5 * d3Z(shift))) {
+            z = d3Add(z, D3(vec3<f32>(0.0, 0.0, shift.h.z), vec3<f32>(0.0, 0.0, shift.l.z)));
+        }
+        s *= scale;
+        updateTrap(z.h);
+        i++;
+    }
+    return mengerTail(d3F(z), s, i);
+}
+
+fn deSierpinskiDeep(q: vec3<f32>) -> f32 {
+    var z = camD3(q);
+    let scale = G.fr2.x;
+    let shift = ifsShift();
+    let iters = G.iparams.x;
+    var s = 1.0;
+    var i = 0;
+    loop {
+        if (i >= iters || fineEnough(length(z.h), s)) {
+            break;
+        }
+        if (dfAdd(d3X(z), d3Y(z)).x < 0.0) {
+            z = D3(vec3<f32>(-z.h.y, -z.h.x, z.h.z), vec3<f32>(-z.l.y, -z.l.x, z.l.z));
+        }
+        if (dfAdd(d3X(z), d3Z(z)).x < 0.0) {
+            z = D3(vec3<f32>(-z.h.z, z.h.y, -z.h.x), vec3<f32>(-z.l.z, z.l.y, -z.l.x));
+        }
+        if (dfAdd(d3Y(z), d3Z(z)).x < 0.0) {
+            z = D3(vec3<f32>(z.h.x, -z.h.z, -z.h.y), vec3<f32>(z.l.x, -z.l.z, -z.l.y));
+        }
+        z = rotD(z);
+        z = d3Sub(d3MulF(z, vec3<f32>(scale)), shift);
+        s *= scale;
+        updateTrap(z.h);
+        i++;
+    }
+    return sierpinskiTail(d3F(z), s, i);
+}
+
+fn deQuatJuliaDeep(q: vec3<f32>) -> f32 {
+    let p = camD3(q);
+    var a = d3X(p);
+    var v = D3(vec3<f32>(p.h.y, p.h.z, G.fr2.w), vec3<f32>(p.l.y, p.l.z, 0.0));
+    let c = G.quatC;
+    let cr = length(c);
+    var md2 = 1.0;
+    var z = vec4<f32>(a.x, v.h);
+    var mz2 = dot(z, z);
+    let iters = G.iparams.x;
+    let bail2 = max(G.fr0.y * G.fr0.y, 4.0);
+    var i = 0;
+    loop {
+        if (i >= iters || fineEnough(max(sqrt(mz2), cr), sqrt(md2))) {
+            break;
+        }
+        md2 *= 4.0 * mz2;
+        let an = dfAddF(dfSub(dfSqr(a), d3Dot(v, v)), c.x);
+        v = d3AddF(d3Scale(v, dfMulF(a, 2.0)), c.yzw);
+        a = an;
+        z = vec4<f32>(a.x, v.h);
+        mz2 = dot(z, z);
+        updateTrap(z.xyz);
+        if (mz2 > bail2) {
+            trap.z = f32(i) / f32(iters);
+            return 0.25 * sqrt(mz2 / md2) * log(max(mz2, 1e-12));
+        }
+        i++;
+    }
+    return quatTail(vec4<f32>(a.x + a.y, d3F(v)), md2, mz2, i);
+}
+
+fn deKleinianDeep(q: vec3<f32>) -> f32 {
+    var p = camD3(q);
+    let csize = G.ifsOffset.xyz;
+    let size = G.fr2.x;
+    var k = 1.0;
+    let iters = G.iparams.x;
+    var i = 0;
+    loop {
+        if (i >= iters || fineEnough(length(p.h), k)) {
+            break;
+        }
+        p = d3Fold(p, csize);
+        let f = dfDiv(df(size), d3Dot(p, p));
+        if (f.x > 1.0) {
+            p = d3Scale(p, f);
+            k *= f.x;
+        }
+        p = rotD(p);
+        updateTrap(p.h);
+        i++;
+    }
+    return kleinianTail(d3F(p), k, i);
+}
+
+fn deDeep(q: vec3<f32>) -> f32 {
+    trap = vec4<f32>(1e10, 1e10, 1.0, 1e10);
+    if (FORMULA == F_MANDELBULB) {
+        return deBulbDeep(q);
+    }
+    if (FORMULA == F_MANDELBOX) {
+        return deBoxDeep(q);
+    }
+    if (FORMULA == F_MENGER) {
+        return deMengerDeep(q);
+    }
+    if (FORMULA == F_SIERPINSKI) {
+        return deSierpinskiDeep(q);
+    }
+    if (FORMULA == F_QUATJULIA) {
+        return deQuatJuliaDeep(q);
+    }
+    if (FORMULA == F_HYBRID) {
+        return deHybridDeep(q);
+    }
+    return deKleinianDeep(q);
+}
+
+// World position of a shader position (f32: only for colouring and the
+// bounding sphere).
+fn worldPos(q: vec3<f32>) -> vec3<f32> {
+    if (DEEP) {
+        return G.camPos.xyz + (G.camLo.xyz + q);
+    }
+    return q;
+}
+
 // ---------------------------------------------------------------- marching
 
 struct Hit {
@@ -331,8 +803,9 @@ fn march(ro: vec3<f32>, rd: vec3<f32>, distOffset: f32) -> Hit {
     var h = Hit(false, 0.0, 0, 1e-6);
     // ray / bounding sphere
     let R = G.fr2.y;
-    let b = dot(ro, rd);
-    let c = dot(ro, ro) - R * R;
+    let row = worldPos(ro);
+    let b = dot(row, rd);
+    let c = dot(row, row) - R * R;
     var disc = b * b - c;
     if (disc < 0.0) {
         return h;
@@ -349,8 +822,9 @@ fn march(ro: vec3<f32>, rd: vec3<f32>, distOffset: f32) -> Hit {
     let maxSteps = G.iparams.y;
     var d = 1e10;
     for (h.steps = 0; h.steps < maxSteps; h.steps++) {
+        h.eps = max((distOffset + h.t) * pixAng, G.deep.x);
+        deEps = h.eps;
         d = DE(ro + rd * h.t);
-        h.eps = max((distOffset + h.t) * pixAng, 1e-7);
         if (d < h.eps) {
             h.hit = true;
             return h;
@@ -456,7 +930,7 @@ fn surfaceColor(p: vec3<f32>, n: vec3<f32>, tr: vec4<f32>) -> vec3<f32> {
     } else if (mode == 3) {
         return mix(G.baseColor.rgb, n * 0.5 + 0.5, G.material.w);
     } else {
-        v = length(p);
+        v = length(worldPos(p));
     }
     let pc = clamp(palette(v * G.material.y + G.material.z), vec3<f32>(0.0), vec3<f32>(1.0));
     return mix(G.baseColor.rgb, pc, G.material.w);
@@ -487,6 +961,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let tanHalf = G.camPos.w;
     var rd = normalize(G.camFwd.xyz + G.camRight.xyz * (ndc.x * tanHalf * G.camRight.w) - G.camUp.xyz * (ndc.y * tanHalf));
     var ro = G.camPos.xyz;
+    var camQ = G.camPos.xyz;
+    if (DEEP) {
+        ro = vec3<f32>(0.0);
+        camQ = vec3<f32>(0.0);
+    }
     if (stochastic && G.camUp.w > 0.0) {
         let focus = G.camFwd.w;
         let fp = ro + rd * (focus / dot(rd, G.camFwd.xyz));
@@ -507,8 +986,17 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var thr = vec3<f32>(1.0);
     var dist = 0.0;
 
+    if (G.post2.w > 1.5) {
+        // debug output (headless --debug-de T): DE at distance T along the ray
+        deEps = G.deep.x;
+        return vec4<f32>(DE(ro + rd * G.post2.z), 0.0, 0.0, 0.0);
+    }
     for (var b = 0; b <= bounces; b++) {
         let m = march(ro, rd, dist);
+        if (G.post2.w > 0.5) {
+            // debug output (headless --debug-march): hit distance, hit, steps, threshold
+            return vec4<f32>(m.t, select(0.0, 1.0, m.hit), f32(m.steps), m.eps);
+        }
         let t = m.t;
         let eps = m.eps;
         let g = f32(m.steps) / f32(maxSteps);
@@ -520,6 +1008,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
 
         let p = ro + rd * t;
+        deEps = eps * 0.5;
         DE(p);
         let tr = trap;
         let n = calcNormal(p, eps * 0.5);
@@ -558,7 +1047,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let spec = pow(max(dot(n, H), 0.0), shin) * G.sunColor.w * diff;
 
         // camera headlight
-        let Lh = normalize(G.camPos.xyz - p);
+        let Lh = normalize(camQ - p);
         let dh = max(dot(n, Lh), 0.0);
         let specH = pow(max(dot(n, normalize(Lh + V)), 0.0), shin) * G.sunColor.w;
 

@@ -17,7 +17,7 @@ pub struct Stats {
     pub interactive: bool,
     pub still_size: (u32, u32),
     pub preview_size: (u32, u32),
-    pub cam_de: f32,
+    pub cam_de: f64,
     pub device: String,
     pub timestamps: bool,
 }
@@ -55,6 +55,12 @@ pub struct Model {
     pub req_focus_center: bool,
     /// -1..1 while the on-screen fly buttons are held.
     pub hold_move: f32,
+    /// Add iterations as the camera gets closer to the surface.
+    pub auto_iterations: bool,
+    /// Deep-zoom state for this frame (set by the app).
+    pub depth: crate::deep::Depth,
+    /// The GPU passed the double-float self-test (None while it runs).
+    pub deep_available: Option<bool>,
 }
 
 impl Default for Model {
@@ -68,6 +74,9 @@ impl Default for Model {
             move_speed: 1.0,
             look_sensitivity: 1.0,
             horizon_lock: true,
+            auto_iterations: true,
+            depth: Default::default(),
+            deep_available: None,
             ui_scale: 1.0,
             panel_open: false,
             show_stats: true,
@@ -112,7 +121,9 @@ impl Model {
             name: name.clone(),
             saved_at: crate::scenes::now_secs(),
             camera: self.camera,
-            params: self.params.clone(),
+            // with the iterations added for this zoom, so the scene looks
+            // the same when loaded (its view is then the base for adding more)
+            params: crate::params::Params { iterations: self.params.iterations + self.depth.extra_iterations, ..self.params.clone() },
         };
         match store.save(&scene, &self.saved) {
             Ok(path) => {
@@ -303,7 +314,18 @@ fn stats_text(m: &Model) -> RichText {
         format!("refining {}/{}", s.sample, m.quality.max_samples)
     };
     let gpu = if s.timestamps { format!(" · {:.1} ms", s.gpu_ms) } else { String::new() };
-    RichText::new(format!("{:.0} fps{gpu} · {mode}", s.fps)).monospace().color(Color32::from_rgb(170, 214, 208))
+    let d = &m.depth;
+    let mut depth = String::new();
+    if d.deep {
+        depth += " · deep";
+    }
+    if d.extra_iterations > 0 {
+        depth += &format!(" · +{} it", d.extra_iterations);
+    }
+    if d.at_limit {
+        depth += " · precision limit";
+    }
+    RichText::new(format!("{:.0} fps{gpu} · {mode}{depth}", s.fps)).monospace().color(Color32::from_rgb(170, 214, 208))
 }
 
 /// Draws the whole UI. `ui` is egui's root Ui.
@@ -503,7 +525,12 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
             m.home_camera = m.camera;
         }
         let p = &mut m.params;
-        sl_i(ui, &mut p.iterations, 1..=60, "iterations");
+        // a saved deep scene can hold more iterations than the slider shows
+        ui.add(Slider::new(&mut p.iterations, 1..=60).clamping(egui::SliderClamping::Edits).text("iterations"));
+        ui.checkbox(&mut m.auto_iterations, "Add iterations when zoomed in").on_hover_text(
+            "Finer detail appears as you get closer; the count above is used at a normal distance",
+        );
+        let p = &mut m.params;
         match p.formula {
             Formula::Mandelbulb => {
                 sl(ui, &mut p.power, 1.5..=16.0, "power");
@@ -651,7 +678,12 @@ fn panel(ui: &mut egui::Ui, m: &mut Model) {
             }
         });
         let c = m.camera.pos;
-        ui.label(format!("pos {:.5} {:.5} {:.5}\nsurface distance {:.2e}", c.x, c.y, c.z, m.stats.cam_de));
+        ui.label(format!("pos {:.15} {:.15} {:.15}\nsurface distance {:.2e}", c.x, c.y, c.z, m.stats.cam_de));
+        ui.label(match m.deep_available {
+            None => "Deep zoom: testing the GPU…",
+            Some(true) => "Deep zoom: double precision available",
+            Some(false) => "Deep zoom: not available on this GPU (zoom stops earlier)",
+        });
     });
 
     egui::CollapsingHeader::new("Post processing").show(ui, |ui| {
@@ -726,7 +758,7 @@ mod tests {
         m.set_scene_store(Store::new(dir.clone()));
         m.params.power = 5.5;
         m.params.dof_blur = 0.03;
-        m.camera = Camera::look_at(Vec3::new(0.3, -1.1, 0.4), Vec3::ZERO);
+        m.camera = Camera::look_at(glam::DVec3::new(0.3, -1.1, 0.4), glam::DVec3::ZERO);
         let view = m.camera;
         m.scene_name = "  Deep dive ".into();
         m.save_scene();
@@ -744,7 +776,7 @@ mod tests {
         let mut m2 = Model::default();
         m2.set_scene_store(Store::new(dir.clone()));
         let i = m2.saved.iter().position(|e| e.scene.name == "Deep dive").unwrap();
-        m2.camera = Camera::look_at(Vec3::new(3.0, 3.0, 3.0), Vec3::ZERO);
+        m2.camera = Camera::look_at(glam::DVec3::new(3.0, 3.0, 3.0), glam::DVec3::ZERO);
         m2.load_scene(i);
         assert_eq!(m2.params.power, 5.5);
         assert_eq!(m2.params.dof_blur, 0.03);

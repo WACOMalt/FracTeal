@@ -193,7 +193,7 @@ mod tests {
             fracteal_scene: FORMAT_VERSION,
             name: name.into(),
             saved_at: t,
-            camera: Camera::look_at(glam::Vec3::new(1.0, -2.0, 0.5), glam::Vec3::ZERO),
+            camera: Camera::look_at(glam::DVec3::new(1.0, -2.0, 0.5), glam::DVec3::ZERO),
             params: Params::for_formula(Formula::Mandelbox),
         }
     }

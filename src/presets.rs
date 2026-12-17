@@ -11,7 +11,7 @@ pub struct Preset {
 }
 
 fn cam(pos: [f32; 3], target: [f32; 3]) -> Camera {
-    Camera::look_at(Vec3::from(pos), Vec3::from(target))
+    Camera::look_at(Vec3::from(pos).as_dvec3(), Vec3::from(target).as_dvec3())
 }
 
 /// Default camera for a formula (used when switching formula).

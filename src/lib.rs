@@ -8,6 +8,7 @@
 pub mod android_insets;
 pub mod app;
 pub mod camera;
+pub mod deep;
 pub mod fractal_cpu;
 #[cfg(all(not(target_os = "android"), not(target_arch = "wasm32")))]
 pub mod headless;
